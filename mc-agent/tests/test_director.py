@@ -88,3 +88,17 @@ def test_three_identical_reflex_triggers_abort_episode(tmp_path):
 
     status = director.get_status(goal_id)
     assert status["state"] == "aborted"
+
+
+def test_note_reflex_event_with_unknown_goal_id_is_noop(tmp_path):
+    director = _director(tmp_path)
+
+    # An unknown goal_id should never raise, including across repeated calls
+    # that would otherwise cross REFLEX_ABORT_THRESHOLD and hit the
+    # unguarded self._goal_to_episode[goal_id] lookup.
+    for _ in range(5):
+        event = ReflexEvent(trigger="hostile_nearby", action_taken="retreat_or_wall", position={"x": 0, "y": 0, "z": 0})
+        director.note_reflex_event("nonexistent-goal-id", event)
+
+    # No stray entry should have been created for the unknown goal_id either.
+    assert "nonexistent-goal-id" not in director._reflex_counts

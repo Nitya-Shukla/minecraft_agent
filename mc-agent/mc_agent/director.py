@@ -63,6 +63,8 @@ class Director:
         return {"stopped": True}
 
     def note_reflex_event(self, goal_id: str, event) -> None:
+        if goal_id not in self._goal_to_episode:
+            return
         counts = self._reflex_counts.setdefault(goal_id, {})
         counts[event.trigger] = counts.get(event.trigger, 0) + 1
 
