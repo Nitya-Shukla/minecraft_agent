@@ -25,6 +25,10 @@ class LeafClient:
         self._lock = threading.Lock()
 
     def start(self) -> None:
+        with self._lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         self._proc = subprocess.Popen(
             self._command,
             cwd=self._leaf_dir,
@@ -52,29 +56,35 @@ class LeafClient:
                 q.put(msg)
 
     def call(self, method: str, params: dict, timeout: float = 10.0) -> Any:
-        if self._proc is None or self._proc.poll() is not None:
-            self.start()
-
         with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start_locked()
+
             call_id = self._next_id
             self._next_id += 1
             q: queue.Queue = queue.Queue()
             self._pending[call_id] = q
 
-        assert self._proc is not None and self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps({"id": call_id, "method": method, "params": params}) + "\n")
-        self._proc.stdin.flush()
+            assert self._proc is not None and self._proc.stdin is not None
+            try:
+                self._proc.stdin.write(json.dumps({"id": call_id, "method": method, "params": params}) + "\n")
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                self._pending.pop(call_id, None)
+                self.stop()
+                raise LeafError(f"failed to send '{method}': {exc}") from exc
 
         try:
             msg = q.get(timeout=timeout)
         except queue.Empty:
-            if self._proc.poll() is not None:
-                self.stop()
+            self._pending.pop(call_id, None)
+            crashed = self._proc.poll() is not None
+            self.stop()
+            if crashed:
                 raise LeafError(f"mc-leaf process exited while waiting for '{method}'")
             raise LeafTimeoutError(f"'{method}' timed out after {timeout}s")
-        finally:
-            self._pending.pop(call_id, None)
 
+        self._pending.pop(call_id, None)
         if "error" in msg:
             raise LeafError(msg["error"])
         return msg["result"]
