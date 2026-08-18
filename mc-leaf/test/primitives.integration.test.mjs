@@ -58,3 +58,33 @@ test('malformed input line does not crash the process, subsequent valid call sti
 
   proc.kill()
 })
+
+test('move_to walks the bot to a nearby coordinate', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000)) // wait for bot to spawn in-world
+
+  const before = await callLeaf(proc, 1, 'get_world_state', {})
+  const startPos = before.result.position
+  const target = {
+    x: startPos.x + 3,
+    y: startPos.y,
+    z: startPos.z + 3,
+  }
+  const res = await callLeaf(proc, 2, 'move_to', target)
+  assert.strictEqual(res.result.arrived, true)
+
+  // Guard against the known mineflayer-pathfinder quirk where goto() can
+  // resolve as "success" without the bot actually moving (e.g. an empty
+  // path on the first computation). Assert the bot's position actually
+  // changed by a meaningful distance, not just that `arrived` is truthy.
+  const dx = res.result.position.x - startPos.x
+  const dz = res.result.position.z - startPos.z
+  const distanceMoved = Math.sqrt(dx * dx + dz * dz)
+  assert.ok(
+    distanceMoved >= 1,
+    `expected bot to move at least 1 block, but moved ${distanceMoved.toFixed(3)} blocks ` +
+      `(start=${JSON.stringify(startPos)}, end=${JSON.stringify(res.result.position)})`
+  )
+
+  proc.kill()
+})

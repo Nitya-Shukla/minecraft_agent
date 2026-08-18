@@ -1,4 +1,7 @@
 // mc-leaf/primitives.mjs
+import pathfinderPkg from 'mineflayer-pathfinder'
+const { goals } = pathfinderPkg
+
 export function get_world_state(bot) {
   const pos = bot.entity.position
   return {
@@ -13,7 +16,10 @@ export function get_world_state(bot) {
 }
 
 export async function move_to(bot, { x, y, z }) {
-  throw new Error('not_implemented')
+  const goal = new goals.GoalNear(x, y, z, 1)
+  await bot.pathfinder.goto(goal)
+  const pos = bot.entity.position
+  return { arrived: true, position: { x: pos.x, y: pos.y, z: pos.z } }
 }
 export async function mine(bot, { x, y, z }) {
   throw new Error('not_implemented')
