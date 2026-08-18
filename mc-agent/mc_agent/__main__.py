@@ -1,0 +1,79 @@
+"""Runnable entrypoint: wire the real components together and serve MCP over stdio.
+
+`mcp_server.build_server(director)` builds the tool surface but nothing was ever
+constructing a `Director` or running the server, so Hermes had no way to start
+this. Run it with either:
+
+    uv run python -m mc_agent
+    uv run mc-agent          # via [project.scripts] in pyproject.toml
+
+Hermes (or any MCP client) launches that command and talks JSON-RPC over the
+process's stdin/stdout. NOTHING ELSE MAY WRITE TO STDOUT while serving --
+`stdio_server()` points fd 1 at stderr for the duration precisely so stray
+prints miss the wire, but code that captured `sys.stdout` earlier could still
+corrupt the stream. Log to stderr.
+"""
+
+import asyncio
+import logging
+import sys
+from pathlib import Path
+
+from mcp.server.stdio import stdio_server
+
+from mc_agent.config import LEAF_DIR, MEMORY_DB_PATH
+from mc_agent.director import Director
+from mc_agent.leaf_client import LeafClient
+from mc_agent.mcp_server import build_server
+from mc_agent.memory.db import get_connection, run_migrations
+from mc_agent.omniroute_client import OmniRouteClient
+
+log = logging.getLogger("mc_agent")
+
+
+def build_director(
+    db_path: Path | None = None,
+    leaf_dir: Path | None = None,
+    start_leaf: bool = True,
+) -> tuple[Director, LeafClient]:
+    """Construct the three real dependencies and the Director over them.
+
+    Returns the LeafClient alongside the Director so the caller can shut the
+    Node subprocess down; the Director keeps no public handle to it.
+
+    `start_leaf=False` exists so the wiring can be exercised in a unit test
+    without spawning Node and connecting to a live Minecraft server.
+    """
+    leaf = LeafClient(leaf_dir or LEAF_DIR)
+    if start_leaf:
+        leaf.start()
+
+    conn = get_connection(db_path or MEMORY_DB_PATH)
+    run_migrations(conn)
+
+    omniroute = OmniRouteClient()
+
+    return Director(leaf_client=leaf, conn=conn, omniroute=omniroute), leaf
+
+
+async def _serve(server) -> None:
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+
+    director, leaf = build_director()
+    server = build_server(director)
+    log.info("mc-agent MCP server ready on stdio (leaf dir: %s)", LEAF_DIR)
+    try:
+        asyncio.run(_serve(server))
+    finally:
+        # The Node leaf is a child process holding a live Minecraft connection;
+        # leaving it orphaned would keep a ghost player logged into the server.
+        leaf.stop()
+
+
+if __name__ == "__main__":
+    main()
