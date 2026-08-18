@@ -9,7 +9,30 @@ class ReflexEvent:
     trigger: str
     action_taken: str
     position: dict
+    threat_position: dict | None = None
     timestamp: float = field(default_factory=time.time)
+
+
+# Conditions and actions for each trigger, keyed by name. TRIGGER_PRIORITY (above)
+# is the actual mechanism that determines which trigger wins when several are
+# true at once: check() below iterates TRIGGER_PRIORITY in order and returns the
+# first match, so reordering TRIGGER_PRIORITY changes real behavior rather than
+# just a comment.
+_CONDITIONS = {
+    "drowning": lambda ws: ws["air"] < 5,
+    "falling": lambda ws: ws["fall_distance"] > 3,
+    "low_hp_combat": lambda ws: ws["hp_drop_this_tick"] > 4 or ws["health"] < 6,
+    "hostile_nearby": lambda ws: ws["nearby_hostiles_within_4"],
+    "hunger": lambda ws: ws["food"] < 6,
+}
+
+_ACTIONS = {
+    "drowning": "surface",
+    "falling": "place_block_underneath",
+    "low_hp_combat": "flee_to_last_safe_position",
+    "hostile_nearby": "retreat_or_wall",
+    "hunger": "eat",
+}
 
 
 class Reflex:
@@ -18,21 +41,11 @@ class Reflex:
 
     def check(self, world_state: dict) -> ReflexEvent | None:
         pos = world_state["position"]
+        threat_position = world_state.get("threat_position")
 
-        if world_state["air"] < 5:
-            return ReflexEvent("drowning", "surface", pos)
-
-        if world_state["fall_distance"] > 3:
-            return ReflexEvent("falling", "place_block_underneath", pos)
-
-        if world_state["hp_drop_this_tick"] > 4 or world_state["health"] < 6:
-            return ReflexEvent("low_hp_combat", "flee_to_last_safe_position", pos)
-
-        if world_state["nearby_hostiles_within_4"]:
-            return ReflexEvent("hostile_nearby", "retreat_or_wall", pos)
-
-        if world_state["food"] < 6:
-            return ReflexEvent("hunger", "eat", pos)
+        for trigger in TRIGGER_PRIORITY:
+            if _CONDITIONS[trigger](world_state):
+                return ReflexEvent(trigger, _ACTIONS[trigger], pos, threat_position)
 
         return None
 
@@ -42,6 +55,7 @@ class Reflex:
             return None
 
         pos = event.position
+        flee_target = self._flee_target(pos, event.threat_position)
         # place_block_underneath calls the `place` primitive without an explicit
         # item — place() (Task 5) already handles "not holding the target item"
         # by returning placed:false rather than raising, so this degrades safely
@@ -49,10 +63,39 @@ class Reflex:
         action_to_call = {
             "surface": ("move_to", {"x": pos["x"], "y": pos["y"] + 3, "z": pos["z"]}),
             "place_block_underneath": ("place", {"x": pos["x"], "y": pos["y"] - 1, "z": pos["z"], "item": None}),
-            "flee_to_last_safe_position": ("move_to", {"x": pos["x"], "y": pos["y"], "z": pos["z"]}),
-            "retreat_or_wall": ("move_to", {"x": pos["x"], "y": pos["y"], "z": pos["z"]}),
+            "flee_to_last_safe_position": ("move_to", flee_target),
+            "retreat_or_wall": ("move_to", flee_target),
             "eat": ("eat", {}),
         }
         method, params = action_to_call[event.action_taken]
         self._leaf.call(method, params)
         return event
+
+    @staticmethod
+    def _flee_target(pos: dict, threat_position: dict | None, distance: float = 5.0) -> dict:
+        """Pick a move_to target that actually moves the bot away from danger.
+
+        If a threat position is known, move `distance` blocks away from it along
+        the (bot - threat) direction, normalized per-axis so the move is not a
+        no-op even when the threat is exactly aligned on one axis. If no threat
+        position is available (real nearby-hostile position data isn't wired up
+        yet), fall back to a vertical retreat consistent with the "surface"
+        action — never a same-position no-op.
+        """
+        if threat_position is None:
+            return {"x": pos["x"], "y": pos["y"] + 3, "z": pos["z"]}
+
+        dx = pos["x"] - threat_position["x"]
+        dz = pos["z"] - threat_position["z"]
+        magnitude = (dx**2 + dz**2) ** 0.5
+
+        if magnitude == 0:
+            # Threat is directly on top of the bot horizontally; pick an
+            # arbitrary escape axis rather than dividing by zero.
+            dx, dz, magnitude = 1.0, 0.0, 1.0
+
+        return {
+            "x": pos["x"] + (dx / magnitude) * distance,
+            "y": pos["y"],
+            "z": pos["z"] + (dz / magnitude) * distance,
+        }
