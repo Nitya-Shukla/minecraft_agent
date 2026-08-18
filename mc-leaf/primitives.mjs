@@ -1,0 +1,26 @@
+// mc-leaf/primitives.mjs
+export function get_world_state(bot) {
+  const pos = bot.entity.position
+  return {
+    position: { x: pos.x, y: pos.y, z: pos.z },
+    health: bot.health,
+    food: bot.food,
+    inventory: bot.inventory.items().map((i) => ({ name: i.name, count: i.count })),
+    nearby_entities: Object.values(bot.entities)
+      .filter((e) => e !== bot.entity && e.position.distanceTo(pos) < 16)
+      .map((e) => ({ type: e.type, name: e.name, distance: e.position.distanceTo(pos) })),
+  }
+}
+
+export async function move_to(bot, { x, y, z }) {
+  throw new Error('not_implemented')
+}
+export async function mine(bot, { x, y, z }) {
+  throw new Error('not_implemented')
+}
+export async function place(bot, { x, y, z, item }) {
+  throw new Error('not_implemented')
+}
+export async function craft(bot, { item, count }) {
+  throw new Error('not_implemented')
+}
