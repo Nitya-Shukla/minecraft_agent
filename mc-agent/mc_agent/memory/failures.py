@@ -1,0 +1,50 @@
+# mc-agent/mc_agent/memory/failures.py
+import json
+import time
+import sqlite3
+
+HARD_BLOCK_THRESHOLD = 3
+
+
+def record_failure(conn: sqlite3.Connection, goal_signature: str, approach_signature: str,
+                    cause: str, evidence: dict) -> None:
+    row = conn.execute(
+        "SELECT id, times_seen FROM failures WHERE goal_signature=? AND approach_signature=?",
+        (goal_signature, approach_signature),
+    ).fetchone()
+    now = time.time()
+    if row:
+        conn.execute(
+            "UPDATE failures SET times_seen=?, cause=?, evidence_json=?, occurred_at=? WHERE id=?",
+            (row["times_seen"] + 1, cause, json.dumps(evidence), now, row["id"]),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO failures (goal_signature, approach_signature, cause, evidence_json, occurred_at, times_seen) "
+            "VALUES (?, ?, ?, ?, ?, 1)",
+            (goal_signature, approach_signature, cause, json.dumps(evidence), now),
+        )
+    conn.commit()
+
+
+def lookup_blockers(conn: sqlite3.Connection, goal_signature: str) -> list[dict]:
+    rows = conn.execute("SELECT * FROM failures WHERE goal_signature=?", (goal_signature,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def is_hard_blocked(conn: sqlite3.Connection, goal_signature: str, approach_signature: str) -> bool:
+    row = conn.execute(
+        "SELECT times_seen FROM failures WHERE goal_signature=? AND approach_signature=?",
+        (goal_signature, approach_signature),
+    ).fetchone()
+    return bool(row and row["times_seen"] >= HARD_BLOCK_THRESHOLD)
+
+
+def explain_failure(conn: sqlite3.Connection, goal_signature: str) -> dict:
+    rows = lookup_blockers(conn, goal_signature)
+    total_seen = sum(r["times_seen"] for r in rows)
+    return {
+        "times_seen": total_seen,
+        "hard_blocked": any(r["times_seen"] >= HARD_BLOCK_THRESHOLD for r in rows),
+        "causes": [r["cause"] for r in rows],
+    }
