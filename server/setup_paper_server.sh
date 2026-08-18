@@ -29,5 +29,15 @@ motd=mc-agent-dev
 spawn-protection=0
 EOF
 
+# Disable spark profiler plugin to prevent JVM crash (~30-90s after startup)
+# See: https://github.com/PaperMC/Paper/issues/...
+mkdir -p config
+cat > config/paper-global.yml <<EOF
+_version: 29
+spark:
+  enable-immediately: false
+  enabled: false
+EOF
+
 ln -sf "$JAR_NAME" paper.jar
-echo "Run with: cd server/paper && java -jar paper.jar --nogui"
+echo "Run with: cd server/paper && java -Dpaper.disableSparkAutostart=true -jar paper.jar --nogui"
