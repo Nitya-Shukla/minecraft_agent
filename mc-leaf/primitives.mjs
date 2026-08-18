@@ -10,8 +10,14 @@ export function get_world_state(bot) {
     health: bot.health,
     food: bot.food,
     inventory: bot.inventory.items().map((i) => ({ name: i.name, count: i.count })),
+    // An entity can transiently exist in bot.entities without a `position`
+    // (spawn packets are processed before the position packet that follows
+    // them, and entities being removed can be observed mid-teardown). Calling
+    // e.position.distanceTo() on one throws, and because this is the ONLY
+    // perception source for both Director and Reflex, that single bad entity
+    // would take down the whole get_world_state call. Filter first, then map.
     nearby_entities: Object.values(bot.entities)
-      .filter((e) => e !== bot.entity && e.position.distanceTo(pos) < 16)
+      .filter((e) => e !== bot.entity && e.position && e.position.distanceTo(pos) < 16)
       .map((e) => ({ type: e.type, name: e.name, distance: e.position.distanceTo(pos) })),
   }
 }
@@ -38,8 +44,17 @@ export async function mine(bot, { x, y, z }) {
   if (!block || block.name === 'air') {
     return { mined: false, block: block ? block.name : 'air' }
   }
+  const originalName = block.name
   await bot.dig(block)
-  return { mined: true, block: block.name }
+  // Same class of dishonesty move_to had (see the comment there): bot.dig()'s
+  // promise resolving does not mean the SERVER accepted the break. mineflayer
+  // updates its own client-side world model optimistically, so an out-of-range,
+  // region-protected, or wrong-tool-tier dig can still resolve cleanly while the
+  // block is untouched server-side. Re-read the block and only claim success if
+  // it actually changed (to air, or to whatever replaced it).
+  const after = bot.blockAt(new Vec3(x, y, z))
+  const mined = !after || after.name === 'air' || after.name !== originalName
+  return { mined, block: originalName }
 }
 export async function place(bot, { x, y, z, item }) {
   const held = bot.inventory.items().find((i) => i.name === item)

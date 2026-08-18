@@ -123,14 +123,43 @@ test('move_to reports arrived:false for an unreachable target (straight up, noth
   proc.kill()
 })
 
-test('mine digs the block underfoot', async () => {
+test('mine digs the block underfoot and reports mined:true only if it actually broke', async () => {
   const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
   await new Promise((r) => setTimeout(r, 8000))
 
   const state = await callLeaf(proc, 1, 'get_world_state', {})
   const p = state.result.position
-  const res = await callLeaf(proc, 2, 'mine', { x: p.x, y: p.y - 1, z: p.z })
-  assert.strictEqual(typeof res.result.mined, 'boolean')
+  const target = { x: Math.floor(p.x), y: Math.floor(p.y) - 1, z: Math.floor(p.z) }
+
+  // `typeof mined === 'boolean'` (the old assertion) passed whether mine()
+  // returned true or false, so it could catch neither a real dig failure nor a
+  // regression of the post-dig verification. Assert the actual value, keyed on
+  // whether a diggable block was actually present -- which mine() reports back
+  // via `block`. NOTE: this suite runs against a persisted world (a documented
+  // deferred gap), and this test digs the block underfoot exactly as the
+  // original did, so both branches are reachable depending on world history.
+  const res = await callLeaf(proc, 2, 'mine', target)
+  if (res.result.block === 'air') {
+    // Nothing to dig at that coordinate: mine() must say so rather than
+    // reporting a success it did not achieve.
+    assert.strictEqual(res.result.mined, false)
+  } else {
+    // A real, diggable block was there, so the dig must have genuinely broken
+    // it -- and mine() must confirm that against the post-dig world rather
+    // than trusting bot.dig()'s promise resolving.
+    assert.strictEqual(
+      res.result.mined,
+      true,
+      `expected the block underfoot to be mined, got ${JSON.stringify(res.result)}`
+    )
+
+    // Independent confirmation that the block really is gone rather than mine()
+    // just claiming so: mining the same coordinate again must now hit the
+    // "nothing to dig" path and honestly report mined:false / air.
+    const again = await callLeaf(proc, 3, 'mine', target)
+    assert.strictEqual(again.result.mined, false)
+    assert.strictEqual(again.result.block, 'air')
+  }
 
   proc.kill()
 })
