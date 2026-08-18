@@ -61,49 +61,51 @@ def main():
     print("Waiting for mc-leaf's bot to spawn...")
     time.sleep(8)
 
-    # Step 4 of the adjusted pass criteria: a direct, real call through the
-    # full stack that isn't set_goal/get_status/stop, proving the live
-    # Minecraft connection genuinely works in this same run.
-    world_state = leaf.call("get_world_state", {})
-    print("get_world_state:", world_state)
-    assert "position" in world_state, "get_world_state did not return a position -- bot may not be spawned"
+    try:
+        # Step 4 of the adjusted pass criteria: a direct, real call through the
+        # full stack that isn't set_goal/get_status/stop, proving the live
+        # Minecraft connection genuinely works in this same run.
+        world_state = leaf.call("get_world_state", {})
+        print("get_world_state:", world_state)
+        assert "position" in world_state, "get_world_state did not return a position -- bot may not be spawned"
 
-    conn = get_connection()
-    run_migrations(conn)
-    omniroute = OmniRouteClient()
-    director = Director(leaf_client=leaf, conn=conn, omniroute=omniroute)
+        conn = get_connection()
+        run_migrations(conn)
+        omniroute = OmniRouteClient()
+        director = Director(leaf_client=leaf, conn=conn, omniroute=omniroute)
 
-    # Exercises the real signature-normalization LLM call inside set_goal
-    # (a real OmniRoute round trip) plus a real episode write.
-    result = director.set_goal("get wood")
-    print("set_goal:", result)
-    assert result["accepted"] is True
-    assert result["goal_id"] is not None
-    goal_id = result["goal_id"]
+        # Exercises the real signature-normalization LLM call inside set_goal
+        # (a real OmniRoute round trip) plus a real episode write.
+        result = director.set_goal("get wood")
+        print("set_goal:", result)
+        assert result["accepted"] is True
+        assert result["goal_id"] is not None
+        goal_id = result["goal_id"]
 
-    # There is no live plan/act loop yet (see module docstring), so this is
-    # expected to show "acting" on every poll -- proving the Director/DB
-    # plumbing works repeatedly without crashing, not that the goal
-    # progresses on its own.
-    for i in range(STATUS_POLLS_BEFORE_STOP):
-        status = director.get_status(goal_id)
-        print(f"status (poll {i + 1}/{STATUS_POLLS_BEFORE_STOP}):", status)
-        assert status["state"] == "acting"
-        time.sleep(POLL_INTERVAL_SECONDS)
+        # There is no live plan/act loop yet (see module docstring), so this is
+        # expected to show "acting" on every poll -- proving the Director/DB
+        # plumbing works repeatedly without crashing, not that the goal
+        # progresses on its own.
+        for i in range(STATUS_POLLS_BEFORE_STOP):
+            status = director.get_status(goal_id)
+            print(f"status (poll {i + 1}/{STATUS_POLLS_BEFORE_STOP}):", status)
+            assert status["state"] == "acting"
+            time.sleep(POLL_INTERVAL_SECONDS)
 
-    # The real proof of end-to-end lifecycle wiring: manually drive the one
-    # state transition that actually exists today (stop -> aborted), then
-    # confirm get_status() observes it through a real DB read.
-    stop_result = director.stop(goal_id, reason="smoke test complete")
-    print("stop:", stop_result)
-    assert stop_result["stopped"] is True
+        # The real proof of end-to-end lifecycle wiring: manually drive the one
+        # state transition that actually exists today (stop -> aborted), then
+        # confirm get_status() observes it through a real DB read.
+        stop_result = director.stop(goal_id, reason="smoke test complete")
+        print("stop:", stop_result)
+        assert stop_result["stopped"] is True
 
-    final_status = director.get_status(goal_id)
-    print("status (after stop):", final_status)
-    assert final_status["state"] == "aborted"
+        final_status = director.get_status(goal_id)
+        print("status (after stop):", final_status)
+        assert final_status["state"] == "aborted"
 
-    leaf.stop()
-    print("SMOKE_TEST_COMPLETE")
+        print("SMOKE_TEST_COMPLETE")
+    finally:
+        leaf.stop()
 
 
 if __name__ == "__main__":
