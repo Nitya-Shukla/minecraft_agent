@@ -31,7 +31,19 @@ export async function mine(bot, { x, y, z }) {
   return { mined: true, block: block.name }
 }
 export async function place(bot, { x, y, z, item }) {
-  throw new Error('not_implemented')
+  const held = bot.inventory.items().find((i) => i.name === item)
+  if (!held) return { placed: false }
+
+  await bot.equip(held, 'hand')
+  const refBlock = bot.blockAt(new Vec3(x, y - 1, z))
+  if (!refBlock) return { placed: false }
+
+  try {
+    await bot.placeBlock(refBlock, new Vec3(0, 1, 0))
+    return { placed: true }
+  } catch {
+    return { placed: false }
+  }
 }
 export async function craft(bot, { item, count }) {
   throw new Error('not_implemented')

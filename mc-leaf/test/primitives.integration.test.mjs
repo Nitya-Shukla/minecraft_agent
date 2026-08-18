@@ -100,3 +100,15 @@ test('mine digs the block underfoot', async () => {
 
   proc.kill()
 })
+
+test('place returns placed:false when the item is not held', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const res = await callLeaf(proc, 2, 'place', { x: p.x + 1, y: p.y, z: p.z, item: 'dirt' })
+  assert.strictEqual(res.result.placed, false)
+
+  proc.kill()
+})
