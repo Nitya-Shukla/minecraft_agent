@@ -1,0 +1,10 @@
+{
+  "name": "mc-leaf",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.mjs",
+  "dependencies": {
+    "mineflayer": "^4.37.1",
+    "mineflayer-pathfinder": "github:PrismarineJS/mineflayer-pathfinder#master"
+  }
+}
