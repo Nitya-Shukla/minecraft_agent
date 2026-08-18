@@ -9,14 +9,16 @@ HARD_BLOCK_THRESHOLD = 3
 def record_failure(conn: sqlite3.Connection, goal_signature: str, approach_signature: str,
                     cause: str, evidence: dict) -> None:
     row = conn.execute(
-        "SELECT id, times_seen FROM failures WHERE goal_signature=? AND approach_signature=?",
+        "SELECT id FROM failures WHERE goal_signature=? AND approach_signature=?",
         (goal_signature, approach_signature),
     ).fetchone()
     now = time.time()
     if row:
+        # Compute the increment in SQL itself so the read-modify-write is atomic
+        # at the database level, rather than racing on a Python-side increment.
         conn.execute(
-            "UPDATE failures SET times_seen=?, cause=?, evidence_json=?, occurred_at=? WHERE id=?",
-            (row["times_seen"] + 1, cause, json.dumps(evidence), now, row["id"]),
+            "UPDATE failures SET times_seen = times_seen + 1, cause=?, evidence_json=?, occurred_at=? WHERE id=?",
+            (cause, json.dumps(evidence), now, row["id"]),
         )
     else:
         conn.execute(
