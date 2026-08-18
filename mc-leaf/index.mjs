@@ -11,7 +11,13 @@ const rl = readline.createInterface({ input: process.stdin })
 
 rl.on('line', async (line) => {
   if (!line.trim()) return
-  const { id, method, params } = JSON.parse(line)
+  let id, method, params
+  try {
+    ({ id, method, params } = JSON.parse(line))
+  } catch (err) {
+    console.error('mc-leaf: failed to parse input line:', err.message)
+    return
+  }
   try {
     if (!ready) throw new Error('bot_not_spawned')
     const fn = primitives[method]
