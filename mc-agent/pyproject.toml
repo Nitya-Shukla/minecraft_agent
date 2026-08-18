@@ -2,7 +2,11 @@
 name = "mc-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["mcp>=1.0.0", "openai>=1.0.0"]
+dependencies = [
+    "mcp>=1.0.0",
+    "mcrcon>=0.7.0",
+    "openai>=1.0.0",
+]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -10,6 +14,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: requires a live Minecraft server",
+]
 
 [dependency-groups]
 dev = [

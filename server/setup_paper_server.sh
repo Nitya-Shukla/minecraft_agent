@@ -27,6 +27,9 @@ server-port=25565
 white-list=false
 motd=mc-agent-dev
 spawn-protection=0
+enable-rcon=true
+rcon.port=25575
+rcon.password=test
 EOF
 
 # Disable spark profiler plugin to prevent JVM crash (~30-90s after startup)

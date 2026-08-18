@@ -369,6 +369,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
+    { name = "mcrcon" },
     { name = "openai" },
 ]
 
@@ -380,6 +381,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", specifier = ">=1.0.0" },
+    { name = "mcrcon", specifier = ">=0.7.0" },
     { name = "openai", specifier = ">=1.0.0" },
 ]
 
@@ -423,6 +425,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/bb/56/9b8e1c152f61f6c6b
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f5/4c/c78d78c3d52b0ac594ad7cc8ef5972adfe070e3597a8a4c6ce0cd39196ea/mcp_types-2.0.0-py3-none-any.whl", hash = "sha256:6b2de797ca2797f568b79529e1b25948e34de511bcc0bd82fef1039a6d1b8eb0", size = 69649, upload-time = "2026-07-28T13:45:30.713Z" },
 ]
+
+[[package]]
+name = "mcrcon"
+version = "0.7.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/48/6aa55387b45cb8f8c69c4034b3438bb5c5b89e45d975ff60539e9ae7d8b7/mcrcon-0.7.0.tar.gz", hash = "sha256:c2f1caf2467e283e0ccd2436f1ce21f04242b03c5fafb3860e3924d764a910d4", size = 4219, upload-time = "2021-07-30T06:59:32.832Z" }
 
 [[package]]
 name = "openai"
