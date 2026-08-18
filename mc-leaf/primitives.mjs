@@ -46,5 +46,35 @@ export async function place(bot, { x, y, z, item }) {
   }
 }
 export async function craft(bot, { item, count }) {
-  throw new Error('not_implemented')
+  const mcData = bot.registry
+  const itemDef = mcData.itemsByName[item]
+  if (!itemDef) return { crafted: false, count: 0 }
+
+  const recipes = bot.recipesFor(itemDef.id, null, 1, null)
+  if (!recipes.length) return { crafted: false, count: 0 }
+
+  try {
+    await bot.craft(recipes[0], count, null)
+    return { crafted: true, count }
+  } catch {
+    return { crafted: false, count: 0 }
+  }
+}
+
+const FOOD_NAMES = new Set([
+  'bread', 'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton',
+  'cooked_rabbit', 'cooked_cod', 'cooked_salmon', 'apple', 'carrot', 'baked_potato',
+])
+
+export async function eat(bot, _params) {
+  const food = bot.inventory.items().find((i) => FOOD_NAMES.has(i.name))
+  if (!food) return { ate: false, item: null }
+
+  try {
+    await bot.equip(food, 'hand')
+    await bot.consume()
+    return { ate: true, item: food.name }
+  } catch {
+    return { ate: false, item: null }
+  }
 }

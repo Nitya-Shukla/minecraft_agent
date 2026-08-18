@@ -112,3 +112,25 @@ test('place returns placed:false when the item is not held', async () => {
 
   proc.kill()
 })
+
+test('craft returns crafted:false when no recipe is satisfiable', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const res = await callLeaf(proc, 1, 'craft', { item: 'diamond_pickaxe', count: 1 })
+  assert.strictEqual(res.result.crafted, false)
+  assert.strictEqual(res.result.count, 0)
+
+  proc.kill()
+})
+
+test('eat returns ate:false when no food is held', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const res = await callLeaf(proc, 1, 'eat', {})
+  assert.strictEqual(res.result.ate, false)
+  assert.strictEqual(res.result.item, null)
+
+  proc.kill()
+})
