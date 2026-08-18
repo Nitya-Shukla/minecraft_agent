@@ -3,10 +3,17 @@ name = "mc-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.0.0",
+    # mcp_server.py registers handlers via Server.add_request_handler(), which
+    # only exists from 2.0.0 onward (1.x used the @server.list_tools() /
+    # @server.call_tool() decorator API). A >=1.0.0 floor would resolve to a
+    # version this code cannot import against.
+    "mcp>=2.0.0",
     "mcrcon>=0.7.0",
     "openai>=1.0.0",
 ]
+
+[project.scripts]
+mc-agent = "mc_agent.__main__:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -15,8 +22,13 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: requires a live Minecraft server",
+    "integration: requires live infrastructure (Paper server and/or the OmniRoute LLM gateway)",
 ]
+# Integration tests mutate the live Minecraft world (teleporting the bot,
+# filling terrain, toggling game rules) and make real LLM calls, so they must
+# never run just because someone typed `pytest`. Opt in explicitly with
+# `uv run pytest tests/ -m integration`.
+addopts = ["-m", "not integration"]
 
 [dependency-groups]
 dev = [
