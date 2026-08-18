@@ -1,5 +1,6 @@
 // mc-leaf/primitives.mjs
 import pathfinderPkg from 'mineflayer-pathfinder'
+import { Vec3 } from 'vec3'
 const { goals } = pathfinderPkg
 
 export function get_world_state(bot) {
@@ -22,7 +23,12 @@ export async function move_to(bot, { x, y, z }) {
   return { arrived: true, position: { x: pos.x, y: pos.y, z: pos.z } }
 }
 export async function mine(bot, { x, y, z }) {
-  throw new Error('not_implemented')
+  const block = bot.blockAt(new Vec3(x, y, z))
+  if (!block || block.name === 'air') {
+    return { mined: false, block: block ? block.name : 'air' }
+  }
+  await bot.dig(block)
+  return { mined: true, block: block.name }
 }
 export async function place(bot, { x, y, z, item }) {
   throw new Error('not_implemented')

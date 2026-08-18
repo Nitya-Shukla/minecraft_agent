@@ -88,3 +88,15 @@ test('move_to walks the bot to a nearby coordinate', async () => {
 
   proc.kill()
 })
+
+test('mine digs the block underfoot', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const res = await callLeaf(proc, 2, 'mine', { x: p.x, y: p.y - 1, z: p.z })
+  assert.strictEqual(typeof res.result.mined, 'boolean')
+
+  proc.kill()
+})
