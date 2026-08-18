@@ -58,6 +58,29 @@ def test_tick_calls_nothing_when_safe():
     assert leaf.calls == []
 
 
+class RaisingLeaf:
+    """A leaf client whose .call() always raises, simulating e.g. a real
+    LeafError from mineflayer-pathfinder timing out on complex terrain."""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, params, timeout=10.0):
+        self.calls.append((method, params))
+        raise RuntimeError("Took too long to decide path to goal!")
+
+
+def test_tick_returns_event_even_when_leaf_call_raises():
+    leaf = RaisingLeaf()
+    reflex = Reflex(leaf)
+
+    event = reflex.tick(_state(air=2))
+
+    assert event is not None
+    assert event.trigger == "drowning"
+    assert len(leaf.calls) == 1
+
+
 def _dist(a, b):
     return ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5
 

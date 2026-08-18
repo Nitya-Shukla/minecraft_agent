@@ -68,7 +68,16 @@ class Reflex:
             "eat": ("eat", {}),
         }
         method, params = action_to_call[event.action_taken]
-        self._leaf.call(method, params)
+        try:
+            self._leaf.call(method, params)
+        except Exception:
+            # The danger was real and correctly detected even if the
+            # mitigating leaf call failed (e.g. pathfinder timing out on
+            # complex terrain). A failed mitigation must never crash the
+            # caller — and the caller still needs to know the trigger fired,
+            # since a mitigation that keeps failing while the bot stays in
+            # danger is arguably more important to count, not less.
+            pass
         return event
 
     @staticmethod
