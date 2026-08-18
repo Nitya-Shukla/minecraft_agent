@@ -89,6 +89,40 @@ test('move_to walks the bot to a nearby coordinate', async () => {
   proc.kill()
 })
 
+test('move_to reports arrived:false for an unreachable target (straight up, nothing to stand on)', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000)) // wait for bot to spawn in-world
+
+  const before = await callLeaf(proc, 1, 'get_world_state', {})
+  const startPos = before.result.position
+  // This is exactly the vertical-fallback target Reflex.tick() asks move_to
+  // for when no threat_position is known (see mc_agent/reflex.py's
+  // _flee_target and the "surface" action): straight up 3 blocks in open
+  // air, with nothing to climb, no ladder/water column, and (on a freshly
+  // spawned bot) no blocks in inventory to scaffold with. There is no
+  // mineflayer-pathfinder move that reaches this goal, so goto() resolves
+  // with an empty path and the bot never moves. Before the fix, move_to
+  // reported {arrived: true} here regardless -- a silent lie. It must now
+  // honestly report arrived:false.
+  const target = { x: startPos.x, y: startPos.y + 3, z: startPos.z }
+  const res = await callLeaf(proc, 2, 'move_to', target)
+  assert.strictEqual(res.result.arrived, false)
+
+  // Confirm the bot genuinely didn't move (within a small margin), i.e. this
+  // isn't accidentally passing because of some unrelated real movement.
+  const dx = res.result.position.x - startPos.x
+  const dy = res.result.position.y - startPos.y
+  const dz = res.result.position.z - startPos.z
+  const distanceMoved = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  assert.ok(
+    distanceMoved < 2,
+    `expected bot to stay near its start position, but moved ${distanceMoved.toFixed(3)} blocks ` +
+      `(start=${JSON.stringify(startPos)}, end=${JSON.stringify(res.result.position)})`
+  )
+
+  proc.kill()
+})
+
 test('mine digs the block underfoot', async () => {
   const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
   await new Promise((r) => setTimeout(r, 8000))

@@ -25,9 +25,20 @@ way:
 2. Reflex.tick()'s fallback vertical (+3) retreat -- used when no
    threat_position is supplied -- requires the bot to pathfind straight up,
    which mineflayer-pathfinder cannot solve without a ladder, water column,
-   or block-placement, and it hung past LeafClient's 10s call timeout. Since
-   this test already knows exactly where it placed the creeper (and it is
-   NoAI, so it does not move), it supplies that as `threat_position`, which
+   or block-placement. It does NOT hang or time out, though: mineflayer-
+   pathfinder's goto() RESOLVES (does not reject) when no path exists --
+   astar.js's best-node tracking never improves past the start node, and
+   goto.js's noPathListener checks path.length === 0 before checking
+   status === 'noPath', short-circuiting to a clean resolution -- so it
+   returned in ~0.1s with `{arrived: True, position: <unchanged>}`: a
+   silent lie, not a timeout. `mc-leaf/primitives.mjs`'s move_to has since
+   been fixed to check the bot's actual post-goto distance to the target
+   and honestly report `arrived: false` in this case -- proven directly
+   below (the `vertical_target`/`vertical_result` block near the end of
+   test_creeper_within_4_blocks_triggers_hostile_nearby) and in mc-leaf's
+   own primitives.integration.test.mjs. This test still supplies
+   `threat_position` explicitly, since this test already knows exactly
+   where it placed the creeper (and it is NoAI, so it does not move), which
    makes Reflex._flee_target compute a horizontal retreat instead -- a real,
    pathfindable move away from a real threat position.
 
@@ -62,12 +73,61 @@ BOT_USERNAME = "mc_agent"
 # generated at this world's spawn point.
 PLATFORM_X, PLATFORM_Y, PLATFORM_Z = -211, 150, 185
 
+# The bot's persisted login position becomes wherever it last stood
+# (server/paper/run.log confirms this: each `logged in with entity id ...`
+# line matches the previous session's final position). Left at the
+# PLATFORM_* coordinates -- y=150, in open sky -- the NEXT task's bot would
+# spawn there, far from any tree, risking a pathfind that exceeds
+# LeafClient's call timeout or a lethal fall. This test's teardown always
+# builds a small guaranteed-solid patch of ground here and teleports the
+# bot onto it before finishing, rather than trusting unexamined natural
+# terrain at some coordinate we didn't verify. Chosen near this world's
+# original spawn area (run.log's very first `logged in` line, before this
+# test's platform ever existed, was `[world]-223.5, 74.0, 167.5`).
+SAFE_X, SAFE_Y, SAFE_Z = -223, 74, 167
+
 
 def _rcon_command(cmd: str) -> str:
     from mcrcon import MCRcon
 
     with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
         return mcr.command(cmd)
+
+
+def _return_bot_to_safe_ground(client: LeafClient) -> dict:
+    """Teleport the bot off the test's high-altitude platform onto a
+    small patch of ground we build and verify ourselves (rather than
+    trusting unexamined natural terrain), then confirm via a real
+    get_world_state call that it landed there safely (no fall damage).
+
+    Returns the confirmed final position.
+    """
+    # Build a solid 3x3 stone pad with headroom, regardless of whatever is
+    # naturally at this coordinate -- guarantees solid ground under the
+    # bot's feet by construction, not by inspection.
+    _rcon_command(
+        f"fill {SAFE_X - 1} {SAFE_Y - 1} {SAFE_Z - 1} "
+        f"{SAFE_X + 1} {SAFE_Y - 1} {SAFE_Z + 1} minecraft:stone"
+    )
+    _rcon_command(
+        f"fill {SAFE_X - 1} {SAFE_Y} {SAFE_Z - 1} "
+        f"{SAFE_X + 1} {SAFE_Y + 2} {SAFE_Z + 1} minecraft:air"
+    )
+    _rcon_command(f"tp {BOT_USERNAME} {SAFE_X} {SAFE_Y} {SAFE_Z}")
+    time.sleep(2)  # let the teleport land and the bot settle
+
+    state = client.call("get_world_state", {})
+    pos = state["position"]
+    assert state["health"] >= 19, (
+        f"bot took damage landing on the safe teardown platform: "
+        f"health={state['health']}, position={pos}"
+    )
+    dx = pos["x"] - SAFE_X
+    dz = pos["z"] - SAFE_Z
+    assert (dx**2 + dz**2) ** 0.5 < 3, (
+        f"bot did not land near the intended safe teardown position: {pos}"
+    )
+    return pos
 
 
 def _prepare_arena() -> None:
@@ -173,11 +233,48 @@ def test_creeper_within_4_blocks_triggers_hostile_nearby():
             return ((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5
 
         assert _dist(after_pos, creeper_pos) > _dist(pos, creeper_pos)
+
+        # Prove the vertical-fallback fix directly (see reason 2 in the
+        # module docstring). Reflex._flee_target's fallback -- used
+        # whenever no threat_position is known -- asks move_to for exactly
+        # {x, y+3, z}. Before mc-leaf/primitives.mjs's move_to was fixed,
+        # this call silently resolved as {arrived: True, position:
+        # <unchanged>} because mineflayer-pathfinder's goto() resolves
+        # (rather than rejecting) on an empty/no-op path. From this same
+        # open-sky platform (nothing to climb, no ladder/water column, and
+        # this freshly-spawned bot holds no blocks to scaffold with), that
+        # target is still genuinely unreachable -- but move_to must now
+        # honestly report arrived:false instead of lying.
+        current_pos = after_state["position"]
+        vertical_target = {
+            "x": current_pos["x"],
+            "y": current_pos["y"] + 3,
+            "z": current_pos["z"],
+        }
+        vertical_result = client.call("move_to", vertical_target)
+        assert vertical_result["arrived"] is False, (
+            "expected the vertical fallback target to be unreachable and "
+            f"honestly reported as such, got {vertical_result}"
+        )
     finally:
-        client.stop()
+        # Return the bot to safe ground BEFORE stopping the client -- this
+        # needs get_world_state (via the still-running leaf) to confirm the
+        # landing. Left un-fixed, the next task's bot would spawn at this
+        # test's permanent y=150 platform (see SAFE_X/SAFE_Y/SAFE_Z above).
+        final_position = None
+        try:
+            final_position = _return_bot_to_safe_ground(client)
+        except Exception as exc:  # pragma: no cover - best effort teardown
+            print(f"WARNING: failed to return bot to safe ground: {exc!r}")
+        finally:
+            client.stop()
+
         # Leave the world clean and normal for whatever runs against it next.
         try:
             _rcon_command("kill @e[type=minecraft:creeper]")
             _rcon_command("gamerule doMobSpawning true")
         except Exception:
             pass
+
+        if final_position is not None:
+            print(f"bot's final position after teardown: {final_position}")

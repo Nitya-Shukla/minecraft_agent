@@ -20,7 +20,18 @@ export async function move_to(bot, { x, y, z }) {
   const goal = new goals.GoalNear(x, y, z, 1)
   await bot.pathfinder.goto(goal)
   const pos = bot.entity.position
-  return { arrived: true, position: { x: pos.x, y: pos.y, z: pos.z } }
+  // mineflayer-pathfinder's goto() RESOLVES (does not reject) when no path
+  // exists: astar.js's best-node tracking never improves past the start
+  // node, and goto.js's noPathListener checks results.path.length === 0
+  // before checking results.status === 'noPath', short-circuiting to a
+  // clean resolution with an empty path. Unconditionally reporting
+  // arrived:true after goto() resolves is therefore a lie whenever no path
+  // was found -- the bot never moved. Verify actual proximity to the goal
+  // (GoalNear's own radius is 1; allow a little slack) before claiming
+  // arrival.
+  const distanceToGoal = pos.distanceTo(new Vec3(x, y, z))
+  const arrived = distanceToGoal <= 2
+  return { arrived, position: { x: pos.x, y: pos.y, z: pos.z } }
 }
 export async function mine(bot, { x, y, z }) {
   const block = bot.blockAt(new Vec3(x, y, z))
