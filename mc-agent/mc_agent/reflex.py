@@ -282,6 +282,16 @@ class ReflexRunner:
         self._thread = threading.Thread(target=self._run, daemon=True, name="reflex")
         self._thread.start()
 
+    def is_alive(self) -> bool:
+        """Whether the safety loop is currently ticking.
+
+        Deliberately read-only: there is no counterpart that stops it (spec
+        section 4 -- reflex is never stoppable, including via the stop tool),
+        so this exists to let callers assert the loop survived something, not
+        to manage its lifecycle.
+        """
+        return self._thread is not None and self._thread.is_alive()
+
     def _run(self) -> None:
         while not self._test_shutdown.is_set():
             started = time.monotonic()

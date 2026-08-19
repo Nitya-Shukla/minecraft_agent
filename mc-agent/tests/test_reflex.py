@@ -492,6 +492,20 @@ def test_runner_thread_ticks_continuously():
         runner._shutdown_for_tests()
 
 
+def test_runner_reports_liveness_without_offering_a_way_to_stop():
+    """is_alive() lets a caller assert the safety loop survived something (the
+    smoke test checks it outlives a stopped goal). It is read-only on purpose:
+    reporting liveness must not become a lifecycle handle."""
+    leaf = ScriptedStateLeaf([_leaf_state()])
+    runner = ReflexRunner(leaf, director=FakeDirector(), tick_hz=200)
+    assert runner.is_alive() is False
+    runner.start()
+    try:
+        assert runner.is_alive() is True
+    finally:
+        runner._shutdown_for_tests()
+
+
 def test_runner_has_no_mcp_reachable_stop():
     """Spec section 4: reflex is never stoppable, including via the `stop` MCP
     tool. The runner deliberately exposes no stop()/close() control surface."""
