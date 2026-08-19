@@ -1,26 +1,40 @@
 # Hermes Minecraft platform plugin
 
 Talk to Hermes from inside Minecraft chat. The plugin registers a
-`minecraft` platform with the Hermes gateway: it spawns and supervises the
-mc-leaf Node chat relay (`mc-leaf/chat_relay.mjs`), which joins the server as
-its own player (default username `hermes`, separate from the acting bot
-`mc_agent`) and bridges chat to newline-delimited JSON on stdio.
+`minecraft` platform with the Hermes gateway: it connects to the **shared
+mc-leaf daemon** on its Unix socket. The daemon owns THE one Minecraft bot
+(default username `mc_agent`), which both **acts** (driven by the mc-agent
+MCP server, another client of the same socket) and **talks** (this adapter).
+There is no separate relay player any more.
 
 ```
-Minecraft server  <--MC protocol-->  chat_relay.mjs  <--JSON lines on stdio-->  adapter.py  <-->  Hermes gateway
+Minecraft server  <--MC protocol-->  mc-leaf daemon  <--JSON lines on ~/.mc-agent/leaf.sock-->  adapter.py  <-->  Hermes gateway
+                                          ^
+                                          |  (same socket, same bot)
+                                    mc-agent MCP server (actuators, reflex)
 ```
 
-- Inbound: a chat line beginning with a **trigger prefix** (default
-  `hermes` or `!`) becomes a Hermes message from that player.
-  `hermes get me wood` → agent turn with text `get me wood`.
-- Outbound: the agent's reply is written as `{"type":"say","message":...}`;
-  the relay flattens markdown, splits into ≤250-char chat lines, and
-  rate-limits (1 line/s). The system prompt additionally instructs the model
-  to answer in one short plain sentence (see `platform_hint` in
-  `adapter.py`; override with `MINECRAFT_PLATFORM_HINT`).
-- Supervision: the relay exits non-zero on disconnect; the adapter restarts
-  it with exponential backoff + jitter (1s doubling to 30s), so a downed
-  Minecraft server never causes a spawn storm.
+- Inbound: the adapter sends `{"id":N,"method":"subscribe","params":
+  {"events":["chat"]}}` once per connection; the daemon then pushes
+  `{"event":"chat","username":...,"message":...,"timestamp":...}` lines.
+  A chat line beginning with a **trigger prefix** (default `hermes` or `!`)
+  becomes a Hermes message from that player. `hermes get me wood` → agent
+  turn with text `get me wood`.
+- Outbound: the agent's reply is sent as the daemon's `say` primitive
+  (`{"id":N,"method":"say","params":{"message":...}}`); the daemon flattens
+  markdown, splits into ≤250-char chat lines, and rate-limits (1 line/s);
+  the `{"queued":N}` response means accepted, not delivered — a long reply
+  is still being typed out after the send returns.
+  The system prompt additionally instructs the model to answer in one short
+  plain sentence (see `platform_hint` in `adapter.py`; override with
+  `MINECRAFT_PLATFORM_HINT`).
+- Supervision: the daemon exits non-zero when its bot disconnects; clients
+  own reconnection. The adapter reconnects with exponential backoff + jitter
+  (1s doubling to 30s), and — when `daemon_script` is configured — spawns
+  the daemon (detached) if nothing is listening. A spawn race with mc-agent
+  is safe: the daemon refuses to bind over a live socket, so both clients
+  end up on the single winner. The daemon deliberately **outlives** the
+  gateway; disconnecting never kills the bot.
 
 ## Install
 
@@ -44,12 +58,17 @@ gateway:
     minecraft:
       enabled: true
       extra:
-        relay_script: /path/to/repo/mc-leaf/chat_relay.mjs
-        host: 127.0.0.1
-        port: 25565
-        username: hermes
+        socket_path: ~/.mc-agent/leaf.sock          # the daemon's Unix socket
+        daemon_script: /path/to/repo/mc-leaf/index.mjs  # enables spawn-if-absent
+        host: 127.0.0.1            # used when spawning the daemon
+        port: 25565                # used when spawning the daemon
+        username: mc_agent         # the ONE bot's name (spawn env + echo guard)
         trigger_prefixes: "hermes,!"   # "*" = respond to every message (noisy!)
 ```
+
+Omit `daemon_script` for connect-only mode: the adapter then waits (with
+backoff) for someone else — normally the mc-agent MCP server — to bring the
+daemon up.
 
 Authorize players in `~/.hermes/.env` (the gateway default-denies unknown
 users):
@@ -61,10 +80,12 @@ MINECRAFT_ALLOWED_USERS=your_player_name
 ```
 
 Then restart the gateway. Every `extra` key can instead be set by env var:
-`MINECRAFT_RELAY_SCRIPT`, `MINECRAFT_HOST`, `MINECRAFT_PORT`,
-`MINECRAFT_USERNAME`, `MINECRAFT_TRIGGER_PREFIXES`, `MINECRAFT_NODE_BIN`
-(env beats YAML). Setting `MINECRAFT_RELAY_SCRIPT` alone enables the
-platform without a config.yaml block.
+`MINECRAFT_SOCKET_PATH` (or `MC_LEAF_SOCKET`, the same variable the daemon
+and mc-agent honor), `MINECRAFT_DAEMON_SCRIPT`, `MINECRAFT_HOST`,
+`MINECRAFT_PORT`, `MINECRAFT_USERNAME`, `MINECRAFT_TRIGGER_PREFIXES`,
+`MINECRAFT_NODE_BIN` (env beats YAML). Setting `MC_LEAF_SOCKET` /
+`MINECRAFT_SOCKET_PATH` alone enables the platform without a config.yaml
+block.
 
 ## Trigger prefix
 
@@ -72,7 +93,9 @@ Default: a message must start with `hermes` (word-boundary aware, any case,
 optional `,`/`:` after it) or `!`. Everything else in chat is ignored —
 otherwise every word every player types becomes an LLM turn. Set
 `trigger_prefixes: "*"` to respond to everything; a bare prefix with nothing
-after it (just `hermes`) is ignored.
+after it (just `hermes`) is ignored. (The trigger word is independent of the
+bot's player name — players keep addressing the bot as `hermes` even though
+it appears in-game as `mc_agent`.)
 
 ## Security: usernames are spoofable on offline-mode servers
 
@@ -94,13 +117,16 @@ cd /path/to/repo
 ~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s hermes-plugin/minecraft/tests -v
 ```
 
-The relay is faked by `tests/fake_relay.py`; no Minecraft server or gateway
-is touched.
+The daemon is faked by `tests/fake_leaf_daemon.py` (the pinned socket
+protocol, no Minecraft connection); no Minecraft server, real daemon, or
+gateway is touched.
 
 ## Limitations
 
 - One global chat: everything maps to a single group chat (`chat_id:
   minecraft`); there are no DMs or threads.
 - No out-of-process cron delivery (`standalone_sender_fn`): `deliver=minecraft`
-  cron jobs work only while the gateway (and its relay) is running.
+  cron jobs work only while the gateway (and its daemon connection) is running.
 - Text only — no media in Minecraft chat.
+- If the daemon is up but its bot has not (yet) joined the server, sends fail
+  retryable until the daemon's `ready` event arrives on this connection.

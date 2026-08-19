@@ -180,6 +180,71 @@ export async function place(bot, { x, y, z, item }) {
 // Interaction range within which a crafting table is usable without moving.
 const CRAFTING_TABLE_RANGE = 4
 
+// Explain WHY nothing was craftable, precisely. recipesFor merges two very
+// different failures (ingredients short vs table recipe with no table in
+// reach) into one empty array; recipesAll ignores the inventory, so diffing
+// the two separates them. The result always carries what was actually found:
+//   crafting_table: {position, distance} for the table within range, or null
+//   missing: [{name, need, have}] for the closest-to-satisfiable recipe
+//            variant (fewest missing ingredients, then smallest shortfall);
+//            [] when the ingredients were fine and only the table was missing
+function diagnoseCraftFailure(bot, itemDef, tableBlock) {
+  const feet = bot.entity && bot.entity.position
+  const base = {
+    crafted: false,
+    count: 0,
+    crafting_table: tableBlock
+      ? {
+          position: { x: tableBlock.position.x, y: tableBlock.position.y, z: tableBlock.position.z },
+          distance: feet ? Math.round(feet.distanceTo(tableBlock.position) * 100) / 100 : null,
+        }
+      : null,
+  }
+
+  // Every recipe for the item, table or not, ignoring the inventory.
+  const all = typeof bot.recipesAll === 'function' ? bot.recipesAll(itemDef.id, null, true) : []
+  if (!all.length) return { ...base, reason: 'no_recipe_for_item' }
+
+  const missingFor = (recipe) =>
+    recipe.delta
+      .filter((d) => d.count < 0)
+      .map((d) => ({
+        name: (bot.registry.items[d.id] && bot.registry.items[d.id].name) || String(d.id),
+        need: -d.count,
+        have: bot.inventory.count(d.id, d.metadata),
+      }))
+      .filter((m) => m.have < m.need)
+  const shortfall = (missing) => missing.reduce((s, m) => s + (m.need - m.have), 0)
+
+  // Report against the variant the player is closest to satisfying (e.g. the
+  // oak_planks pickaxe when holding oak planks, not the crimson one).
+  let bestMissing = null
+  for (const recipe of all) {
+    const missing = missingFor(recipe)
+    if (
+      !bestMissing ||
+      missing.length < bestMissing.length ||
+      (missing.length === bestMissing.length && shortfall(missing) < shortfall(bestMissing))
+    ) {
+      bestMissing = missing
+    }
+  }
+
+  if (bestMissing.length === 0) {
+    // Ingredients are fine, so the only thing recipesFor could have rejected
+    // is requiresTable with no table in reach.
+    return { ...base, missing: [], reason: 'no_crafting_table_in_reach' }
+  }
+  const tableAlsoMissing = !tableBlock && all.every((r) => r.requiresTable)
+  return {
+    ...base,
+    missing: bestMissing,
+    reason: tableAlsoMissing
+      ? 'missing_ingredients_and_no_crafting_table_in_reach'
+      : 'missing_ingredients',
+  }
+}
+
 export async function craft(bot, { item, count }) {
   const wanted = Math.max(1, Math.floor(count || 1))
   const mcData = bot.registry
@@ -193,27 +258,32 @@ export async function craft(bot, { item, count }) {
       .reduce((sum, i) => sum + i.count, 0)
   const before = countOf()
 
-  // recipesFor's 4th arg is the crafting-table block. Passing null restricts
-  // the search to 2x2 in-hand recipes; the old code ALWAYS passed null, which
-  // silently made every table recipe (tools, most of the tech tree)
-  // "uncraftable". Try in-hand first, then retry against a crafting table
-  // within interaction range.
-  let table = null
-  let recipes = bot.recipesFor(itemDef.id, null, 1, null)
-  if ((!recipes || !recipes.length) && typeof bot.findBlock === 'function') {
-    const nearbyTable = bot.findBlock({
+  // Look for a crafting table INDEPENDENTLY of recipe satisfiability, so a
+  // failure can say WHICH precondition actually broke (a live run failed
+  // every wooden_pickaxe craft behind one merged reason string, and the
+  // caller wrongly concluded the placed table was "not recognized").
+  let tableBlock = null
+  if (typeof bot.findBlock === 'function') {
+    tableBlock = bot.findBlock({
       matching: (b) => b && b.name === 'crafting_table',
       maxDistance: CRAFTING_TABLE_RANGE,
-    })
-    if (nearbyTable) {
-      recipes = bot.recipesFor(itemDef.id, null, 1, nearbyTable)
-      table = nearbyTable
-    }
+    }) || null
+  }
+
+  // recipesFor's 4th arg is the crafting-table block (mineflayer only tests
+  // its truthiness for requiresTable filtering; bot.craft needs the actual
+  // Block to activate). Passing null restricts the search to 2x2 in-hand
+  // recipes; the old code ALWAYS passed null, which silently made every
+  // table recipe (tools, most of the tech tree) "uncraftable". Try in-hand
+  // first, then retry against the table within interaction range.
+  let table = null
+  let recipes = bot.recipesFor(itemDef.id, null, 1, null)
+  if ((!recipes || !recipes.length) && tableBlock) {
+    recipes = bot.recipesFor(itemDef.id, null, 1, tableBlock)
+    table = tableBlock
   }
   if (!recipes || !recipes.length) {
-    // Either the ingredients are missing, or the recipe needs a crafting
-    // table and none is within reach -- recipesFor cannot tell us which.
-    return { crafted: false, count: 0, reason: 'no_satisfiable_recipe_or_no_crafting_table_in_reach' }
+    return diagnoseCraftFailure(bot, itemDef, tableBlock)
   }
 
   let error = null
@@ -419,4 +489,105 @@ function notableBlocks(bot) {
   // helps nobody.
   notableCache.set(bot, { at: now, counts })
   return counts
+}
+
+// --- say: in-game chat as a primitive (moved from the deleted chat_relay.mjs
+// so the ONE bot both acts and talks; any RPC client can make it speak) ---
+
+// Vanilla/Paper rejects chat packets over 256 chars; stay under with margin
+// so a stray suffix can never push a line over the wire limit.
+export const CHAT_MAX_LENGTH = 250
+// Paper's spam detector kicks clients that chat too fast (vanilla allows a
+// burst of ~20 then kicks). One line per second is unambiguously safe, keeps
+// multi-line replies readable, and long replies are the rare case anyway (the
+// LLM is prompted to answer short and single-line; splitting is a safety net).
+export const CHAT_SEND_INTERVAL_MS = 1000
+
+// Flatten stray markdown into plain text. Chat renders no markup, so fences,
+// bold markers and bullet dashes are pure noise there. Deliberately
+// conservative: only unambiguous markdown syntax is touched -- single
+// underscores are left alone because Minecraft identifiers (oak_log,
+// iron_ore) depend on them.
+export function flattenMarkdown(text) {
+  return text
+    .split('\n')
+    .filter((line) => !/^\s*(```|~~~)/.test(line)) // drop fence lines, keep their content
+    .map((line) => line
+      .replace(/^\s{0,3}#{1,6}\s+/, '')            // heading markers
+      .replace(/^\s*[-*+]\s+/, '')                 // bullet markers
+      .replace(/\*\*([^*]+)\*\*/g, '$1')           // **bold**
+      .replace(/\*([^*]+)\*/g, '$1')               // *italic*
+      .replace(/`([^`]+)`/g, '$1'))                // `inline code`
+    .join('\n')
+}
+
+// Split a message into chat-safe lines: newlines become separate lines
+// (the server rejects embedded newlines), blank lines are dropped, and any
+// line over maxLen is split on the last space before the limit -- or hard-cut
+// when a single word exceeds it.
+export function splitChatMessage(message, maxLen = CHAT_MAX_LENGTH) {
+  const lines = []
+  for (const rawLine of message.replace(/\r\n?/g, '\n').split('\n')) {
+    let line = rawLine.trim()
+    if (!line) continue
+    while (line.length > maxLen) {
+      let cut = line.lastIndexOf(' ', maxLen)
+      if (cut <= 0) cut = maxLen // one unbreakable word: hard split
+      lines.push(line.slice(0, cut).trimEnd())
+      line = line.slice(cut).trimStart()
+    }
+    if (line) lines.push(line)
+  }
+  return lines
+}
+
+// Outgoing chat goes through a per-bot rate-limited FIFO: one line per
+// CHAT_SEND_INTERVAL_MS, tracked ACROSS say calls so a burst of short
+// replies is throttled exactly like one long one. Per-bot (WeakMap, like
+// the notable_blocks cache) so stub bots in tests never share pacing.
+const chatQueues = new WeakMap() // bot -> { queue, draining, lastSentAt }
+
+function chatQueueFor(bot) {
+  let q = chatQueues.get(bot)
+  if (!q) {
+    q = { queue: [], draining: false, lastSentAt: 0 }
+    chatQueues.set(bot, q)
+  }
+  return q
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function drainChatQueue(bot, q, sendIntervalMs) {
+  if (q.draining) return
+  q.draining = true
+  while (q.queue.length) {
+    const wait = q.lastSentAt + sendIntervalMs - Date.now()
+    if (wait > 0) await sleep(wait)
+    const line = q.queue.shift()
+    try {
+      bot.chat(line)
+    } catch (err) {
+      // A single failed line must never wedge the queue or crash dispatch.
+      console.error('mc-leaf: failed to send chat line:', err.message)
+    }
+    q.lastSentAt = Date.now()
+  }
+  q.draining = false
+}
+
+// say({message}) -> {queued: <lines>}. Returns as soon as the lines are
+// queued (a long reply must not block the RPC for seconds); the drain sends
+// them in the background at the rate limit. `opts` exists for tests only --
+// production dispatch calls fn(bot, params) and gets the real constants.
+export async function say(bot, { message } = {}, opts = {}) {
+  if (typeof message !== 'string') throw new Error('say requires a string `message`')
+  const maxLen = opts.maxLen ?? CHAT_MAX_LENGTH
+  const sendIntervalMs = opts.sendIntervalMs ?? CHAT_SEND_INTERVAL_MS
+  const lines = splitChatMessage(flattenMarkdown(message), maxLen)
+  const q = chatQueueFor(bot)
+  q.queue.push(...lines)
+  // Fire and forget: drainChatQueue catches per-line send failures itself.
+  drainChatQueue(bot, q, sendIntervalMs)
+  return { queued: lines.length }
 }

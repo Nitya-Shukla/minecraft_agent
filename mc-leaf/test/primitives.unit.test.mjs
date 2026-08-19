@@ -349,33 +349,103 @@ test('a rejecting primitive produces an error envelope without killing other in-
 // true` without ever checking the inventory: the same "silent lie" class
 // already fixed in move_to and mine.)
 
-function craftBot({ recipes2x2 = [], recipesTable = [], tableBlock = null,
-                    items = [], craftImpl = null } = {}) {
-  const inv = items.map((i) => ({ ...i })) // mutable inventory
-  const recipesForCalls = []
-  const craftCalls = []
+// The old stubs hand-wrote recipesFor/findBlock and so proved nothing about
+// real mineflayer semantics -- craft shipped broken against the live server
+// while these tests were green. This harness injects mineflayer's REAL craft
+// plugin (recipesFor/recipesAll, with their inventory-delta filtering and
+// requiresTable logic) over the real 1.21.4 registry and recipe data; only
+// the layers that need a server are replaced: bot.craft's window-clicking is
+// simulated by applying recipe.delta to the stub inventory (exactly what a
+// successful craft does to it), and findBlock follows the documented
+// contract (Block with name/type/position in, honest distance check).
+import craftPluginInject from 'mineflayer/lib/plugins/craft.js'
+import minecraftData from 'minecraft-data'
+const registry1214 = minecraftData('1.21.4')
+
+function craftBot({ items = [], tablePos = null, craftImpl = 'apply-delta' } = {}) {
+  const registry = registry1214
+  const mkItem = (name, count) => ({ name, type: registry.itemsByName[name].id, count })
+  const inv = items.map(([name, count]) => mkItem(name, count))
+  const feet = new Vec3(0.5, 64, 0.5)
   const bot = {
-    registry: { itemsByName: { stick: { id: 800 }, oak_planks: { id: 801 } } },
-    inventory: { items: () => inv.map((i) => ({ ...i })) },
-    recipesFor: (id, meta, min, table) => {
-      recipesForCalls.push({ id, table })
-      return table ? recipesTable : recipes2x2
+    registry,
+    entity: { position: feet },
+    inventory: {
+      // Real contract: Window.count(itemType, metadata) sums matching stacks.
+      count: (id, _metadata) => inv.filter((i) => i.type === id).reduce((s, i) => s + i.count, 0),
+      items: () => inv.map((i) => ({ ...i })),
     },
-    findBlock: () => tableBlock,
-    craft: async (recipe, count, table) => {
-      craftCalls.push({ recipe, count, table })
-      if (craftImpl) return craftImpl(recipe, count, table, inv)
+    // Real contract: the matcher receives a Block (with name/type), and only
+    // blocks within maxDistance of the bot's position are returned.
+    findBlock: ({ matching, maxDistance }) => {
+      if (!tablePos) return null
+      const block = {
+        name: 'crafting_table',
+        type: registry.blocksByName.crafting_table.id,
+        position: tablePos,
+      }
+      if (!matching(block)) return null
+      if (tablePos.distanceTo(feet.floored()) > maxDistance) return null
+      return block
     },
   }
-  return { bot, inv, recipesForCalls, craftCalls }
+  craftPluginInject(bot) // the REAL recipesFor / recipesAll / craft
+  const craftCalls = []
+  const applyDeltaOnce = (recipe) => {
+    for (const d of recipe.delta) {
+      if (d.count >= 0) continue
+      let toRemove = -d.count
+      for (const stack of inv) {
+        if (stack.type !== d.id) continue
+        const take = Math.min(stack.count, toRemove)
+        stack.count -= take
+        toRemove -= take
+      }
+      if (toRemove > 0) throw new Error('missing ingredient')
+    }
+    for (let i = inv.length - 1; i >= 0; i--) if (inv[i].count === 0) inv.splice(i, 1)
+    for (const d of recipe.delta) {
+      if (d.count <= 0) continue
+      const name = registry.items[d.id].name
+      inv.push(mkItem(name, d.count))
+    }
+  }
+  // Replace only the window-clicking layer of the real bot.craft (it drives
+  // real server windows); the same signature and failure modes are kept.
+  bot.craft = async (recipe, count, table) => {
+    craftCalls.push({ recipe, count, table })
+    if (recipe.requiresTable && !table) throw new Error('Recipe requires craftingTable, but one was not supplied')
+    if (typeof craftImpl === 'function') return craftImpl(recipe, count, table, inv, mkItem)
+    for (let i = 0; i < (count ?? 1); i++) applyDeltaOnce(recipe)
+  }
+  return { bot, inv, craftCalls, mkItem }
 }
 
-test('craft reports the ACTUAL inventory delta, never the requested count', async () => {
-  // The model asks for 1 stick; the recipe execution actually yields 4.
-  const { bot } = craftBot({
-    recipes2x2: [{ id: 'stick_recipe' }],
-    craftImpl: (recipe, count, table, inv) => { inv.push({ name: 'stick', count: 4 }) },
+test('craft crafts a wooden pickaxe through a REAL table recipe when planks, sticks and a table are in reach', async () => {
+  // The exact live failure: 3 planks + 2 sticks in inventory, crafting table
+  // placed adjacent at head height. This must craft, full stop.
+  const { bot, craftCalls } = craftBot({
+    items: [['oak_planks', 3], ['stick', 2]],
+    tablePos: new Vec3(1, 65, 1),
   })
+  const res = await craft(bot, { item: 'wooden_pickaxe', count: 1 })
+  assert.strictEqual(res.crafted, true, `expected a craft, got ${JSON.stringify(res)}`)
+  assert.strictEqual(res.count, 1)
+  // The found table Block itself was handed to bot.craft (activateBlock needs it).
+  assert.strictEqual(craftCalls[0].table.name, 'crafting_table')
+})
+
+test('craft still crafts a 2x2 in-hand recipe with no crafting table anywhere', async () => {
+  const { bot, craftCalls } = craftBot({ items: [['oak_log', 1]] })
+  const res = await craft(bot, { item: 'oak_planks', count: 1 })
+  assert.strictEqual(res.crafted, true)
+  assert.strictEqual(res.count, 4) // one log -> four planks
+  assert.strictEqual(craftCalls[0].table, null)
+})
+
+test('craft reports the ACTUAL inventory delta, never the requested count', async () => {
+  // The model asks for 1 stick; the real recipe execution actually yields 4.
+  const { bot } = craftBot({ items: [['oak_planks', 2]] })
   const res = await craft(bot, { item: 'stick', count: 1 })
   assert.strictEqual(res.crafted, true)
   assert.strictEqual(res.count, 4)
@@ -385,38 +455,13 @@ test('craft returns crafted:false when bot.craft resolves but the inventory did 
   // bot.craft() resolving proves nothing (same class as move_to/mine): a
   // server-rejected craft used to be reported as {crafted:true, count:N}.
   const { bot } = craftBot({
-    recipes2x2: [{ id: 'stick_recipe' }],
+    items: [['oak_planks', 2]],
     craftImpl: () => {}, // resolves cleanly, crafts nothing
   })
   const res = await craft(bot, { item: 'stick', count: 2 })
   assert.strictEqual(res.crafted, false)
   assert.strictEqual(res.count, 0)
   assert.ok(res.reason, 'an honest failure must say why')
-})
-
-test('craft falls back to a nearby crafting table when no 2x2 recipe exists', async () => {
-  const table = { name: 'crafting_table', position: new Vec3(1, 64, 1) }
-  const { bot, craftCalls, recipesForCalls } = craftBot({
-    recipes2x2: [],                       // nothing craftable in-hand...
-    recipesTable: [{ id: 'table_recipe' }], // ...but the table recipe exists
-    tableBlock: table,
-    craftImpl: (recipe, count, tbl, inv) => { inv.push({ name: 'stick', count: 4 }) },
-  })
-  const res = await craft(bot, { item: 'stick', count: 1 })
-  assert.strictEqual(res.crafted, true)
-  assert.strictEqual(res.count, 4)
-  // The table recipe was queried AND the table was passed to bot.craft.
-  assert.ok(recipesForCalls.some((c) => c.table === table))
-  assert.strictEqual(craftCalls[0].table, table)
-})
-
-test('craft reports crafted:false with a reason when no recipe is satisfiable anywhere', async () => {
-  const { bot, craftCalls } = craftBot({ recipes2x2: [], recipesTable: [], tableBlock: null })
-  const res = await craft(bot, { item: 'stick', count: 1 })
-  assert.strictEqual(res.crafted, false)
-  assert.strictEqual(res.count, 0)
-  assert.ok(res.reason)
-  assert.strictEqual(craftCalls.length, 0)
 })
 
 test('craft reports crafted:false for an unknown item', async () => {
@@ -427,9 +472,9 @@ test('craft reports crafted:false for an unknown item', async () => {
 
 test('craft reports a partial result honestly when bot.craft rejects midway', async () => {
   const { bot } = craftBot({
-    recipes2x2: [{ id: 'stick_recipe' }],
-    craftImpl: (recipe, count, table, inv) => {
-      inv.push({ name: 'stick', count: 4 }) // one execution landed...
+    items: [['oak_planks', 2]],
+    craftImpl: (recipe, count, table, inv, mkItem) => {
+      inv.push(mkItem('stick', 4))      // one execution landed...
       throw new Error('missing ingredient') // ...then it ran dry
     },
   })
@@ -440,14 +485,82 @@ test('craft reports a partial result honestly when bot.craft rejects midway', as
 })
 
 test('craft counts pre-existing stacks correctly (delta, not total)', async () => {
-  const { bot } = craftBot({
-    recipes2x2: [{ id: 'stick_recipe' }],
-    items: [{ name: 'stick', count: 10 }],
-    craftImpl: (recipe, count, table, inv) => { inv.push({ name: 'stick', count: 4 }) },
-  })
+  const { bot } = craftBot({ items: [['stick', 10], ['oak_planks', 2]] })
   const res = await craft(bot, { item: 'stick', count: 1 })
   assert.strictEqual(res.crafted, true)
   assert.strictEqual(res.count, 4) // NOT 14
+})
+
+// --- diagnostic failure reasons ---
+// A live run failed every wooden_pickaxe craft and the single merged reason
+// string ("no_satisfiable_recipe_or_no_crafting_table_in_reach") made it
+// impossible to tell WHICH precondition broke. The failure result now says
+// which one, and carries what was actually found: the table (position and
+// distance) and the ingredient counts.
+
+test('ingredients present but no table in reach: the reason blames the table, not the ingredients', async () => {
+  const { bot, craftCalls } = craftBot({ items: [['oak_planks', 3], ['stick', 2]] }) // no table anywhere
+  const res = await craft(bot, { item: 'wooden_pickaxe', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.count, 0)
+  assert.strictEqual(res.reason, 'no_crafting_table_in_reach')
+  assert.strictEqual(res.crafting_table, null)
+  assert.deepStrictEqual(res.missing, []) // the ingredients were NOT the problem
+  assert.strictEqual(craftCalls.length, 0)
+})
+
+test('a table beyond interaction range does not count as in reach', async () => {
+  const { bot } = craftBot({
+    items: [['oak_planks', 3], ['stick', 2]],
+    tablePos: new Vec3(20, 64, 0), // exists, but 20 blocks away
+  })
+  const res = await craft(bot, { item: 'wooden_pickaxe', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.reason, 'no_crafting_table_in_reach')
+  assert.strictEqual(res.crafting_table, null)
+})
+
+test('table in reach but ingredients short: missing_ingredients, with per-item need/have and the table found', async () => {
+  const { bot } = craftBot({
+    items: [['oak_planks', 1]], // needs 3 planks + 2 sticks
+    tablePos: new Vec3(1, 65, 1),
+  })
+  const res = await craft(bot, { item: 'wooden_pickaxe', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.reason, 'missing_ingredients')
+  // The table WAS found and is reported, so nobody blames it again.
+  assert.deepStrictEqual(res.crafting_table.position, { x: 1, y: 65, z: 1 })
+  assert.strictEqual(res.crafting_table.distance, Math.round(new Vec3(0.5, 64, 0.5).distanceTo(new Vec3(1, 65, 1)) * 100) / 100)
+  // The closest-to-satisfiable variant (oak) is the one reported.
+  assert.deepStrictEqual(res.missing, [
+    { name: 'oak_planks', need: 3, have: 1 },
+    { name: 'stick', need: 2, have: 0 },
+  ])
+})
+
+test('both preconditions broken: the reason says so explicitly', async () => {
+  const { bot } = craftBot({ items: [] }) // nothing in inventory, no table
+  const res = await craft(bot, { item: 'wooden_pickaxe', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.reason, 'missing_ingredients_and_no_crafting_table_in_reach')
+  assert.strictEqual(res.crafting_table, null)
+  assert.ok(res.missing.length >= 1)
+})
+
+test('an ingredient-only failure on a 2x2 recipe never blames a crafting table', async () => {
+  const { bot, craftCalls } = craftBot({ items: [] }) // sticks need planks; no table required
+  const res = await craft(bot, { item: 'stick', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.reason, 'missing_ingredients')
+  assert.ok(res.missing.length >= 1)
+  assert.strictEqual(craftCalls.length, 0)
+})
+
+test('an item with no crafting recipe at all is reported as such', async () => {
+  const { bot } = craftBot({ items: [] })
+  const res = await craft(bot, { item: 'ender_pearl', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.reason, 'no_recipe_for_item')
 })
 
 // --- find_blocks: targeted block search (perception gap fix) ---
@@ -686,4 +799,153 @@ test('the notable_blocks cache is per-bot, not global', () => {
   assert.deepStrictEqual(get_world_state(b.bot).notable_blocks, { water: 1 })
   assert.strictEqual(a.findBlocksCalls.length, 1)
   assert.strictEqual(b.findBlocksCalls.length, 1)
+})
+
+// --- say: chat as a primitive (moved here from the deleted chat_relay.mjs;
+// its unit coverage lives on below -- one bot now both acts and talks) ---
+
+import { say, splitChatMessage, flattenMarkdown, CHAT_MAX_LENGTH, CHAT_SEND_INTERVAL_MS } from '../primitives.mjs'
+import { EventEmitter } from 'node:events'
+
+// A stub bot for say(): only a recording chat() is touched by the send path.
+function sayBot() {
+  const bot = new EventEmitter()
+  bot.username = 'mc_agent'
+  bot.chatCalls = [] // { msg, at } in send order
+  bot.chat = (msg) => bot.chatCalls.push({ msg, at: Date.now() })
+  return bot
+}
+
+// Poll until the bot has sent `n` chat lines (the drain is timer-driven).
+function waitForChats(bot, n, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now()
+    const check = () => {
+      if (bot.chatCalls.length >= n) return resolve(bot.chatCalls)
+      if (Date.now() - t0 > timeoutMs) return reject(new Error(`timed out waiting for ${n} chat sends (got ${bot.chatCalls.length})`))
+      setTimeout(check, 2)
+    }
+    check()
+  })
+}
+
+test('say sends a short message verbatim as one chat line and reports {queued: 1}', async () => {
+  const bot = sayBot()
+  const res = await say(bot, { message: 'on it' }, { sendIntervalMs: 1 })
+  assert.deepStrictEqual(res, { queued: 1 })
+  const calls = await waitForChats(bot, 1)
+  assert.strictEqual(calls[0].msg, 'on it')
+  assert.strictEqual(calls.length, 1)
+})
+
+test('say splits a long message across chat lines, none exceeding the limit, no content lost', async () => {
+  const bot = sayBot()
+  const message = 'the quick brown fox jumps over the lazy dog and then keeps on running far away'
+  const res = await say(bot, { message }, { sendIntervalMs: 1, maxLen: 40 })
+  assert.ok(res.queued >= 2)
+  await waitForChats(bot, res.queued)
+  await new Promise((r) => setTimeout(r, 30)) // let any extra lines drain
+  const lines = bot.chatCalls.map((c) => c.msg)
+  for (const line of lines) assert.ok(line.length <= 40, `line too long: ${JSON.stringify(line)}`)
+  // Split on word boundaries: no word torn apart, no content lost.
+  assert.strictEqual(lines.join(' '), message)
+})
+
+test('a word longer than the limit is hard-split rather than dropped or oversent', () => {
+  const lines = splitChatMessage('a'.repeat(95), 40)
+  assert.deepStrictEqual(lines, ['a'.repeat(40), 'a'.repeat(40), 'a'.repeat(15)])
+})
+
+test('say turns newlines into separate chat lines and skips blank lines', async () => {
+  const bot = sayBot()
+  const res = await say(bot, { message: 'first line\n\n  \nsecond line\r\nthird line' }, { sendIntervalMs: 1 })
+  assert.deepStrictEqual(res, { queued: 3 })
+  const calls = await waitForChats(bot, 3)
+  assert.deepStrictEqual(calls.map((c) => c.msg), ['first line', 'second line', 'third line'])
+  // No chat line may contain a newline (the server rejects them).
+  for (const c of calls) assert.ok(!/[\r\n]/.test(c.msg))
+})
+
+test('multi-line says preserve order and are spaced by the send interval', async () => {
+  const interval = 40
+  const bot = sayBot()
+  await say(bot, { message: 'one\ntwo\nthree' }, { sendIntervalMs: interval })
+  const calls = await waitForChats(bot, 3)
+  assert.deepStrictEqual(calls.map((c) => c.msg), ['one', 'two', 'three'])
+  // Each consecutive pair must be separated by roughly the interval
+  // (allow scheduling slack downward, but far more than zero).
+  for (let i = 1; i < calls.length; i++) {
+    const gap = calls[i].at - calls[i - 1].at
+    assert.ok(gap >= interval - 15, `gap ${gap}ms between line ${i - 1} and ${i} is too small`)
+  }
+})
+
+test('the rate limit is tracked ACROSS say calls: a burst of says is paced like one long one', async () => {
+  const interval = 40
+  const bot = sayBot()
+  await say(bot, { message: 'alpha\nbeta' }, { sendIntervalMs: interval })
+  await say(bot, { message: 'gamma' }, { sendIntervalMs: interval })
+  const calls = await waitForChats(bot, 3)
+  assert.deepStrictEqual(calls.map((c) => c.msg), ['alpha', 'beta', 'gamma'])
+  for (let i = 1; i < calls.length; i++) {
+    const gap = calls[i].at - calls[i - 1].at
+    assert.ok(gap >= interval - 15, `gap ${gap}ms between line ${i - 1} and ${i} is too small`)
+  }
+})
+
+test('the say queue is per-bot: two bots do not share pacing', async () => {
+  const a = sayBot()
+  const b = sayBot()
+  await say(a, { message: 'from a' }, { sendIntervalMs: 60000 }) // huge interval: a second line on `a` would stall
+  await say(b, { message: 'from b' }, { sendIntervalMs: 60000 })
+  await waitForChats(a, 1)
+  await waitForChats(b, 1) // b's first line must not wait behind a's interval
+  assert.strictEqual(a.chatCalls[0].msg, 'from a')
+  assert.strictEqual(b.chatCalls[0].msg, 'from b')
+})
+
+test('say rejects a missing or non-string message (error envelope, never a crash or a send)', async () => {
+  const bot = sayBot()
+  await assert.rejects(() => say(bot, {}), /message/)
+  await assert.rejects(() => say(bot, { message: 42 }), /message/)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.strictEqual(bot.chatCalls.length, 0)
+})
+
+test('stray markdown is flattened before sending: fences, bold, backticks, bullets', async () => {
+  const bot = sayBot()
+  const res = await say(bot, { message: 'I need:\n- **oak logs**\n- `crafting_table`\n```\ncraft stick\n```' }, { sendIntervalMs: 1 })
+  assert.deepStrictEqual(res, { queued: 4 })
+  const calls = await waitForChats(bot, 4)
+  assert.deepStrictEqual(calls.map((c) => c.msg), [
+    'I need:',
+    'oak logs',
+    'crafting_table',
+    'craft stick',
+  ])
+})
+
+test('flattenMarkdown strips heading markers and paired asterisks but leaves underscores in item names alone', () => {
+  assert.strictEqual(flattenMarkdown('## Plan'), 'Plan')
+  assert.strictEqual(flattenMarkdown('get *two* **oak_log** now'), 'get two oak_log now')
+  // Minecraft item names use single underscores mid-word; never touch them.
+  assert.strictEqual(flattenMarkdown('mine iron_ore near spawn'), 'mine iron_ore near spawn')
+})
+
+test('a failing bot.chat() is logged and skipped; later lines still send', async () => {
+  const bot = sayBot()
+  let first = true
+  const realChat = bot.chat
+  bot.chat = (msg) => {
+    if (first) { first = false; throw new Error('chat closed') }
+    realChat(msg)
+  }
+  await say(bot, { message: 'boom\nsurvivor' }, { sendIntervalMs: 1 })
+  const calls = await waitForChats(bot, 1)
+  assert.strictEqual(calls[0].msg, 'survivor')
+})
+
+test('exported chat constants respect the protocol hard limits', () => {
+  assert.ok(CHAT_MAX_LENGTH > 0 && CHAT_MAX_LENGTH <= 256)
+  assert.ok(CHAT_SEND_INTERVAL_MS >= 500)
 })

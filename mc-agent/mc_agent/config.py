@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 MEMORY_DB_PATH = Path.home() / ".mc-agent" / "memory.db"
@@ -39,8 +40,20 @@ LEAF_ACTION_TIMEOUT = 60.0
 WORLD_STATE_TIMEOUT = 5.0
 
 # ---------------------------------------------------------------------------
-# Leaf process lifecycle (spec section 6: auto-reconnect WITH backoff).
+# Leaf daemon lifecycle (spec section 6: auto-reconnect WITH backoff).
 # ---------------------------------------------------------------------------
+# The leaf is a long-lived daemon on a Unix socket that SEVERAL clients share
+# (this MCP server acting, the Hermes chat plugin talking): one bot, one
+# Minecraft player, doing both. Whichever client finds nothing listening
+# spawns the daemon (detached; it outlives its spawner). MC_LEAF_SOCKET is
+# the same env var the daemon itself honors.
+LEAF_SOCKET_PATH = Path(
+    os.environ.get("MC_LEAF_SOCKET", str(Path.home() / ".mc-agent" / "leaf.sock"))
+).expanduser()
+# Bound on one connect attempt (including spawning the daemon and waiting for
+# its socket to accept). Generous enough for a cold Node start; failures are
+# then throttled by the backoff below, so this is not a retry loop's period.
+LEAF_CONNECT_TIMEOUT = 10.0
 # Respawn backoff when the Node leaf keeps dying (Minecraft server down): the
 # first consecutive failure is retried immediately, then the cooldown doubles
 # from LEAF_BACKOFF_BASE up to LEAF_BACKOFF_MAX. Inside the window, calls fail

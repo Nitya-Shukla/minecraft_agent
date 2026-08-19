@@ -177,7 +177,9 @@ def main() -> int:
         return 0
     finally:
         # close() latches shutdown so the unstoppable reflex thread cannot
-        # respawn Node just before exit and orphan a ghost player.
+        # re-dial just before exit. It only disconnects: the leaf daemon is
+        # shared (the Hermes chat plugin talks through the same bot) and
+        # deliberately stays up -- the bot remaining online is by design.
         leaf.close()
 
 

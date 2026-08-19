@@ -1,14 +1,16 @@
 name: minecraft-platform
 label: Minecraft
 kind: platform
-version: 0.1.0
+version: 0.2.0
 description: >
   Minecraft in-game chat gateway adapter for Hermes Agent.
-  Spawns and supervises the mc-leaf Node chat relay (chat_relay.mjs), which
-  joins the Minecraft server as its own player and bridges chat to
-  newline-delimited JSON on stdio. Messages beginning with a trigger prefix
-  (default "hermes" or "!") are dispatched to the agent; replies are sent
-  back into in-game chat (the relay splits and rate-limits long replies).
+  Connects to the shared mc-leaf daemon on its Unix socket (spawning it if
+  nothing is listening and a daemon script is configured). The daemon owns
+  THE one Minecraft bot, which both acts (driven by the mc-agent MCP server,
+  another client of the same socket) and talks (this adapter): chat arrives
+  as pushed events, replies go out through the daemon's `say` primitive
+  (which splits and rate-limits long messages). Messages beginning with a
+  trigger prefix (default "hermes" or "!") are dispatched to the agent.
 
   Security: on online-mode=false servers in-game usernames are NOT
   authenticated — anyone who can reach the server can join under any name.
@@ -16,24 +18,29 @@ description: >
 author: Deepak
 # ``requires_env`` / ``optional_env`` entries are surfaced in the
 # ``hermes config`` UI via the platform-plugin env var injector in
-# ``hermes_cli/config.py``.
-requires_env:
-  - name: MINECRAFT_RELAY_SCRIPT
-    description: "Absolute path to mc-leaf/chat_relay.mjs"
-    prompt: "Path to chat_relay.mjs"
-    password: false
+# ``hermes_cli/config.py``.  Nothing is hard-required: the daemon socket
+# path has a sane default (~/.mc-agent/leaf.sock).
+requires_env: []
 optional_env:
+  - name: MC_LEAF_SOCKET
+    description: "Unix socket of the shared mc-leaf daemon (default: ~/.mc-agent/leaf.sock; shared with mc-agent and the daemon itself)"
+    prompt: "Leaf daemon socket path"
+    password: false
+  - name: MINECRAFT_DAEMON_SCRIPT
+    description: "Absolute path to mc-leaf/index.mjs; when set, the adapter spawns the daemon if nothing is listening (requires Node.js)"
+    prompt: "Path to mc-leaf/index.mjs (or empty for connect-only)"
+    password: false
   - name: MINECRAFT_HOST
-    description: "Minecraft server host (default: 127.0.0.1)"
+    description: "Minecraft server host, used when spawning the daemon (default: 127.0.0.1)"
     prompt: "Minecraft server host"
     password: false
   - name: MINECRAFT_PORT
-    description: "Minecraft server port (default: 25565)"
+    description: "Minecraft server port, used when spawning the daemon (default: 25565)"
     prompt: "Minecraft server port"
     password: false
   - name: MINECRAFT_USERNAME
-    description: "Relay player username (default: hermes)"
-    prompt: "Relay username"
+    description: "The shared bot's player username, used when spawning the daemon and as the own-echo guard (default: mc_agent)"
+    prompt: "Bot username"
     password: false
   - name: MINECRAFT_TRIGGER_PREFIXES
     description: "Comma-separated chat trigger prefixes (default: 'hermes,!'; '*' responds to every message)"
@@ -52,7 +59,7 @@ optional_env:
     prompt: "Home channel (or empty)"
     password: false
   - name: MINECRAFT_NODE_BIN
-    description: "Node.js executable used to run the relay (default: node)"
+    description: "Node.js executable used to spawn the daemon (default: node)"
     prompt: "Node executable"
     password: false
   - name: MINECRAFT_PLATFORM_HINT

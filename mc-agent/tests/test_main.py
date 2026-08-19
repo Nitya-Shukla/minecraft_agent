@@ -14,14 +14,19 @@ from mc_agent.reflex import ReflexEventLog, ReflexRunner
 
 
 def test_build_deps_wires_the_real_dependencies(tmp_path):
-    # start_leaf=False keeps this a unit test: no Node subprocess, no live
-    # Minecraft connection. Everything else is the real object.
+    # start_leaf=False keeps this a unit test: no daemon spawn/connect, no
+    # live Minecraft connection. Everything else is the real object.
     deps, leaf, runner = entrypoint.build_deps(
         db_path=tmp_path / "memory.db", start_leaf=False
     )
 
     assert isinstance(deps, ToolDeps)
     assert isinstance(leaf, LeafClient)
+    # Shared-daemon mode: the leaf client talks to the Unix socket that the
+    # Hermes chat plugin shares (one bot acts AND talks), not a private
+    # stdio subprocess.
+    from mc_agent.config import LEAF_SOCKET_PATH
+    assert leaf._socket_path == LEAF_SOCKET_PATH
     assert deps.leaf is leaf
     assert isinstance(deps.omniroute, OmniRouteClient)
     assert isinstance(deps.reflex_log, ReflexEventLog)

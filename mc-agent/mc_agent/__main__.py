@@ -12,7 +12,9 @@ prints miss the wire, but code that captured `sys.stdout` earlier could still
 corrupt the stream. Log to stderr.
 
 What gets wired (there is no Director any more -- Hermes is the agent):
-  * LeafClient -> the mc-leaf Node executor (spawned, bot logs into the server)
+  * LeafClient -> the shared mc-leaf daemon on its Unix socket (connected,
+    spawning the daemon first if nothing is listening; the daemon's bot is
+    the ONE Minecraft player, shared with the Hermes chat plugin)
   * SQLite memory DB, opened and migrated (failures + signature_cache only)
   * OmniRouteClient -- used ONLY for signature normalization in the failure index
   * ReflexEventLog + ReflexRunner -- the in-process safety layer, started here,
@@ -27,7 +29,7 @@ from pathlib import Path
 
 from mcp.server.stdio import stdio_server
 
-from mc_agent.config import LEAF_DIR, MEMORY_DB_PATH
+from mc_agent.config import LEAF_DIR, LEAF_SOCKET_PATH, MEMORY_DB_PATH
 from mc_agent.leaf_client import LeafClient
 from mc_agent.mcp_server import ToolDeps, build_server
 from mc_agent.memory.db import get_connection, run_migrations
@@ -41,20 +43,29 @@ def build_deps(
     db_path: Path | None = None,
     leaf_dir: Path | None = None,
     start_leaf: bool = True,
+    socket_path: Path | None = None,
 ) -> tuple[ToolDeps, LeafClient, ReflexRunner]:
     """Construct the real dependencies for the tool surface, plus the
     ReflexRunner over the same leaf.
 
-    Returns the LeafClient alongside so the caller can shut the Node
-    subprocess down, and the ReflexRunner so the caller can assert on it. The
-    runner is only STARTED when the leaf is (each reflex tick is a leaf call,
-    and LeafClient auto-respawns Node on call, so ticking without start_leaf
-    would spawn a bot connection nobody asked for).
+    The LeafClient runs in shared-daemon mode: it connects to the mc-leaf
+    daemon's Unix socket (default MC_LEAF_SOCKET / ~/.mc-agent/leaf.sock)
+    and spawns the daemon first if nothing is listening. The daemon's single
+    bot both acts (this process) and talks (the Hermes chat plugin, a second
+    client on the same socket).
+
+    Returns the LeafClient alongside so the caller can disconnect it on
+    shutdown, and the ReflexRunner so the caller can assert on it. The
+    runner is only STARTED when the leaf is (each reflex tick is a leaf
+    call, and LeafClient auto-reconnects on call -- spawning the daemon if
+    needed -- so ticking without start_leaf would create a bot connection
+    nobody asked for).
 
     `start_leaf=False` exists so the wiring can be exercised in a unit test
     without spawning Node and connecting to a live Minecraft server.
     """
-    leaf = LeafClient(leaf_dir or LEAF_DIR)
+    leaf = LeafClient(leaf_dir or LEAF_DIR,
+                      socket_path=socket_path or LEAF_SOCKET_PATH)
     if start_leaf:
         leaf.start()
 
@@ -88,17 +99,21 @@ def main() -> None:
 
     deps, leaf, _runner = build_deps()
     server = build_server(deps)
-    log.info("mc-agent MCP server ready on stdio (leaf dir: %s); reflex ticking", LEAF_DIR)
+    log.info(
+        "mc-agent MCP server ready on stdio (leaf socket: %s, leaf dir: %s); "
+        "reflex ticking", LEAF_SOCKET_PATH, LEAF_DIR,
+    )
     try:
         asyncio.run(_serve(server))
     finally:
-        # The Node leaf is a child process holding a live Minecraft connection;
-        # leaving it orphaned would keep a ghost player logged into the server.
-        # close() (not stop()) latches shutdown: the unstoppable reflex
-        # thread's next tick would otherwise race this teardown and respawn
-        # Node just before exit -- exactly the ghost player the line above
-        # warns about. After close(), any late reflex call gets a clear
-        # "leaf client is closed" error instead of a fresh process.
+        # The leaf daemon is SHARED (the Hermes chat plugin talks through the
+        # same bot) and deliberately outlives this process -- the bot staying
+        # online is the design now, not a ghost to fear. close() therefore
+        # only disconnects; what it still must do is LATCH shutdown: the
+        # unstoppable reflex thread's next tick would otherwise race this
+        # teardown and re-dial (or even spawn a daemon) just before exit.
+        # After close(), any late reflex call gets a clear "leaf client is
+        # closed" error instead of a fresh connection.
         leaf.close()
 
 

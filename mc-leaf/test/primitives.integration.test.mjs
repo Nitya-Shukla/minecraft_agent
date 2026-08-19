@@ -1,7 +1,18 @@
 // mc-leaf/test/primitives.integration.test.mjs
-import { test } from 'node:test'
+//
+// These tests connect a REAL bot to the live Minecraft server (kicking any
+// player already logged in under the same username) and mutate the world
+// over RCON. Like the Python suite's `-m integration` marker, they must
+// never run just because someone typed `node --test test/*.test.mjs`:
+// opt in explicitly with MC_LEAF_INTEGRATION=1.
+import { test as nodeTest } from 'node:test'
 import assert from 'node:assert'
 import { spawn } from 'node:child_process'
+
+const SKIP = process.env.MC_LEAF_INTEGRATION === '1'
+  ? false
+  : 'connects a live bot to the Minecraft server; opt in with MC_LEAF_INTEGRATION=1'
+const test = (name, fn) => nodeTest(name, { skip: SKIP }, fn)
 
 function callLeaf(proc, id, method, params) {
   return new Promise((resolve) => {
@@ -490,4 +501,86 @@ test('notable_blocks keeps get_world_state fast enough for the 10 Hz safety loop
   assert.ok(max < 100, `worst get_world_state took ${max}ms, would starve a 10 Hz loop`)
 
   proc.kill()
+})
+
+test('craft makes a wooden pickaxe from a REAL placed crafting table (the live failure case)', async () => {
+  // Regression for a live failure: planks and sticks in inventory, a
+  // crafting table placed adjacent to the bot, and every craft attempt
+  // failed behind the old merged "no_satisfiable_recipe_or_no_crafting_
+  // table_in_reach" reason. This drives the full path against the real
+  // server: real recipesFor filtering, real findBlock, real window clicks.
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000)) // wait for bot to spawn in-world
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const fx = Math.floor(p.x)
+  const fy = Math.floor(p.y)
+  const fz = Math.floor(p.z)
+  // Adjacent at head height, like the live run that failed.
+  const tablePos = { x: fx + 1, y: fy + 1, z: fz }
+
+  await rconCommands([
+    'clear mc_agent',
+    `setblock ${tablePos.x} ${tablePos.y} ${tablePos.z} minecraft:crafting_table`,
+    'give mc_agent minecraft:oak_planks 3',
+    'give mc_agent minecraft:stick 2',
+  ])
+  // Let the block-change and inventory packets reach the client.
+  await new Promise((r) => setTimeout(r, 1500))
+
+  try {
+    const res = await callLeaf(proc, 2, 'craft', { item: 'wooden_pickaxe', count: 1 })
+    assert.ok(!res.error, `craft errored: ${res.error}`)
+    assert.strictEqual(res.result.crafted, true,
+      `craft failed against a real adjacent table: ${JSON.stringify(res.result)}`)
+    assert.strictEqual(res.result.count, 1)
+
+    // The pickaxe is really in the inventory and the ingredients are gone.
+    const after = await callLeaf(proc, 3, 'get_world_state', {})
+    const inv = after.result.inventory
+    assert.ok(inv.some((i) => i.name === 'wooden_pickaxe'),
+      `no wooden_pickaxe in inventory: ${JSON.stringify(inv)}`)
+    assert.ok(!inv.some((i) => i.name === 'oak_planks' || i.name === 'stick'),
+      `ingredients not consumed: ${JSON.stringify(inv)}`)
+  } finally {
+    await rconCommands([
+      `setblock ${tablePos.x} ${tablePos.y} ${tablePos.z} minecraft:air`,
+      'clear mc_agent',
+    ])
+    proc.kill()
+  }
+})
+
+test('craft failure diagnostics are honest against the real server: table found, ingredients blamed', async () => {
+  // The counterpart of the regression above: with the table in reach but an
+  // empty inventory, the failure must blame the INGREDIENTS and report the
+  // table it found -- never the old merged reason.
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const tablePos = { x: Math.floor(p.x) + 1, y: Math.floor(p.y) + 1, z: Math.floor(p.z) }
+
+  await rconCommands([
+    'clear mc_agent',
+    `setblock ${tablePos.x} ${tablePos.y} ${tablePos.z} minecraft:crafting_table`,
+  ])
+  await new Promise((r) => setTimeout(r, 1500))
+
+  try {
+    const res = await callLeaf(proc, 2, 'craft', { item: 'wooden_pickaxe', count: 1 })
+    assert.ok(!res.error, `craft errored: ${res.error}`)
+    assert.strictEqual(res.result.crafted, false)
+    assert.strictEqual(res.result.reason, 'missing_ingredients')
+    assert.deepStrictEqual(res.result.crafting_table.position, tablePos)
+    assert.ok(res.result.missing.length >= 1)
+  } finally {
+    await rconCommands([
+      `setblock ${tablePos.x} ${tablePos.y} ${tablePos.z} minecraft:air`,
+      'clear mc_agent',
+    ])
+    proc.kill()
+  }
 })

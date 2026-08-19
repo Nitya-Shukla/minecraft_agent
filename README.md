@@ -29,9 +29,10 @@ this README; §4 reflex and §3's failure-index idea live on).
 - The tool surface, reflex layer, failure index, and DB migration are
   implemented and unit-tested against fakes (including tests that drive the
   real registered MCP handlers end to end in-process).
-- The leaf transport (concurrent JSON-RPC over stdio, abort preemption,
-  respawn backoff) is unchanged from the previous iteration and keeps its
-  full test suite.
+- The leaf transport (concurrent JSON-RPC, abort preemption, reconnect
+  backoff) keeps its full test suite. It now runs over the shared daemon's
+  Unix socket by default (stdio private-process mode survives for one-off
+  runs and keeps its fake-subprocess tests).
 - **The new tool surface has not yet been driven by a live Hermes** — wiring
   it into Hermes (config block below) is the next step, and
   `scripts/run_tool_surface_check.py` (unrun as of this writing) is the
@@ -42,7 +43,7 @@ this README; §4 reflex and §3's failure-index idea live on).
 | Path | What it is |
 |---|---|
 | `mc-agent/` | Python: MCP tool surface, Reflex safety layer, failure index (SQLite), entrypoint |
-| `mc-leaf/` | Node: thin Mineflayer executor exposing dumb primitives over stdio JSON-RPC |
+| `mc-leaf/` | Node: thin Mineflayer executor — a long-lived daemon exposing dumb primitives (and chat events) over JSON-RPC on a Unix socket |
 | `server/` | Paper 1.21.4 local dev server + setup script |
 | `scripts/` | Throwaway spikes (e.g. the pathfinder-vs-1.21.4 validation spike) |
 
@@ -167,8 +168,11 @@ cd mc-agent
 uv run python -m mc_agent     # or: uv run mc-agent
 ```
 
-`mc_agent/__main__.py` constructs the real `LeafClient` (spawning `mc-leaf`,
-which logs a bot into the running Paper server), opens and **migrates** the
+`mc_agent/__main__.py` constructs the real `LeafClient` in shared-daemon
+mode: it connects to the mc-leaf daemon's Unix socket (`MC_LEAF_SOCKET`,
+default `~/.mc-agent/leaf.sock`), spawning the daemon first — detached, so
+it outlives this process — if nothing is listening; the daemon logs the one
+bot (`mc_agent`) into the running Paper server. It then opens and **migrates** the
 SQLite DB at `~/.mc-agent/memory.db` (the current migration drops the old
 agent-era `episodes`/`facts`/`skills` tables and preserves `failures` and
 `signature_cache` with their contents), starts the ReflexRunner, and serves
@@ -202,53 +206,60 @@ then be asked in chat to play: it reads the world with
 with `record_failure`, and checks `get_status` for what the reflex layer did
 in between.
 
-## Minecraft chat relay (`mc-leaf/chat_relay.mjs`)
+## Minecraft chat: one bot that acts AND talks
 
-Talking to Hermes **in Minecraft chat** goes through a small standalone relay
-— a second Mineflayer connection that joins as its own player (one account
-cannot hold two connections; the acting bot stays `mc_agent`) and bridges
-chat to newline-delimited JSON on stdio. It is not part of the JSON-RPC
-primitive surface; the Hermes messaging-platform plugin (Python) spawns and
-drives it:
+Talking to Hermes **in Minecraft chat** goes through the same bot that does
+the acting. There is no second `hermes` player and no separate chat relay any
+more (`mc-leaf/chat_relay.mjs` is gone): `mc-leaf` is a **long-lived daemon**
+on a Unix domain socket that many clients share, and chat is part of its
+primitive surface.
 
 ```bash
-cd mc-leaf && node chat_relay.mjs
-# env: MC_HOST (default 127.0.0.1), MC_PORT (25565), MC_USERNAME (hermes)
+cd mc-leaf && node index.mjs --socket ~/.mc-agent/leaf.sock
+# env: MC_LEAF_SOCKET (socket path), MC_HOST (default 127.0.0.1),
+#      MC_PORT (25565), MC_USERNAME (mc_agent)
 ```
 
-**stdout — events, one JSON object per line** (nothing else is ever printed
-to stdout; logs go to stderr):
+**Who starts the daemon, and who owns it: nobody and everybody.** Both
+clients — the mc-agent MCP server (`LeafClient`) and the Hermes minecraft
+platform plugin (`hermes-plugin/minecraft/adapter.py`) — connect to the
+socket and, if nothing is listening, spawn the daemon themselves (detached,
+its own session, logs to `~/.mc-agent/leaf.log`). A spawn race is safe: the
+daemon refuses to bind over a live socket, the loser exits, both clients
+connect to the winner. The daemon deliberately **outlives its clients** —
+closing the MCP server or restarting the Hermes gateway leaves the bot
+online; the bot only leaves the server when the daemon dies (it exits
+non-zero when the Minecraft connection drops, and each client then
+reconnects/respawns with its own exponential backoff).
+
+**Wire protocol** (newline-delimited JSON both ways; requests carry
+per-connection ids):
 
 ```json
-{"type":"ready","username":"hermes"}
-{"type":"chat","username":"glitchxx0","message":"hermes get me wood","timestamp":1787164341.3}
-{"type":"error","message":"kicked: ..."}
+{"id":1,"method":"subscribe","params":{"events":["chat"]}}
+{"id":2,"method":"say","params":{"message":"on it"}}
+{"id":3,"method":"get_world_state","params":{}}
 ```
 
-`ready` is emitted exactly once, when the bot has spawned and can chat —
-wait for it before sending. One `chat` per incoming player message
-(`timestamp` is float epoch seconds); the relay's own messages are never
-echoed back, or the agent would talk to itself.
-
-**stdin — commands, one JSON object per line:**
+Responses are `{"id":N,"result":...}` / `{"id":N,"error":...}`. Pushes have
+**no id** and always an `event` key:
 
 ```json
-{"type":"say","message":"on it"}
+{"event":"ready","username":"mc_agent"}
+{"event":"chat","username":"glitchxx0","message":"hermes get me wood","timestamp":1787164341.3}
 ```
 
-Minecraft chat rejects messages over 256 chars and embedded newlines, so the
-relay flattens stray markdown (fences, `**bold**`, bullets — the LLM is
-prompted to reply in short plain text, this is the safety net), converts
-newlines to separate chat lines, and word-wraps anything longer than
-`CHAT_MAX_LENGTH` (250, margin under the 256 wire limit). Lines drain
-through a FIFO at one per `CHAT_SEND_INTERVAL_MS` (1000 ms — Paper kicks
-clients that chat faster). Malformed stdin lines are logged to stderr and
-skipped, never fatal.
+`chat` events go only to connections that subscribed; the bot's own chat is
+never echoed back, or the agent would talk to itself. The `say` primitive
+flattens stray markdown, splits anything over 250 chars into separate chat
+lines (the wire limit is 256), and rate-limits to one line per second (Paper
+kicks clients that chat faster) — the LLM is separately prompted to keep
+replies to one short plain sentence, so the splitter is a safety net.
 
-On disconnect/kick/connection error the relay emits a final
-`{"type":"error"}` event and **exits non-zero** — same lifecycle contract as
-the leaf itself: a dead connection is a dead process, and the parent restarts
-it with its own backoff.
+The Hermes plugin (see `hermes-plugin/minecraft/README.md`) subscribes to
+`chat`, applies a trigger-prefix gate (default `hermes` or `!` — players
+still address the bot as "hermes" even though the player is `mc_agent`), and
+sends replies as `say` requests.
 
 ## Tests
 
@@ -278,9 +289,14 @@ wall-clock time and world modification.
 
 ```bash
 cd mc-leaf
-node --test test/primitives.unit.test.mjs         # no server needed
-node --test test/chat_relay.unit.test.mjs         # no server needed
+node --test test/primitives.unit.test.mjs         # no server needed (includes say/chat splitting)
 node --test test/primitives.integration.test.mjs  # needs the live Paper server
+```
+
+**Hermes minecraft platform plugin tests (stdlib-only, Hermes venv python):**
+
+```bash
+~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s hermes-plugin/minecraft/tests -v
 ```
 
 **End-to-end tool-surface check** — drives the real registered MCP handlers
