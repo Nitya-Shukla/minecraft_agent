@@ -139,7 +139,14 @@ def main() -> int:
             tc.failures.append(f"is_blocked should be true after 3 failures, got {blocked}")
         tc.call("explain_failure", {"goal": THROWAWAY_GOAL})
 
-        p = status["position"]
+        # Re-read the position rather than reusing the one captured before the
+        # mine: breaking the block underfoot drops the bot several blocks, and
+        # a move_to aimed at where it *used* to be is unreachable -- pathfinder
+        # then searches for the full LEAF_ACTION_TIMEOUT (60s) rather than
+        # failing fast. These two calls only need a trivially reachable target;
+        # the bot's current position is one.
+        fresh = tc.call("get_status", {}) or {}
+        p = fresh.get("position") if isinstance(fresh.get("position"), dict) else status["position"]
         print("-- labeled actuator call must be REFUSED (structured, not is_error) --")
         refusal = tc.call("move_to", {"x": p["x"], "y": p["y"], "z": p["z"],
                                       "approach": THROWAWAY_APPROACH})
