@@ -339,8 +339,6 @@ def test_sudden_hp_drop_flees_immediately_without_trying_to_eat():
 import threading
 import time
 
-from mc_agent.director import Director
-from mc_agent.memory.db import get_connection, run_migrations
 from mc_agent.reflex import (
     GROUND_UNKNOWN_DISTANCE,
     ReflexRunner,
@@ -477,7 +475,7 @@ class ScriptedStateLeaf:
         return [(m, p) for (m, p) in self.calls if m == name]
 
 
-class FakeDirector:
+class FakeObserver:
     def __init__(self):
         self.events = []
 
@@ -487,30 +485,30 @@ class FakeDirector:
 
 def test_tick_once_safe_state_does_nothing():
     leaf = ScriptedStateLeaf([_leaf_state()])
-    runner = ReflexRunner(leaf, director=FakeDirector())
+    runner = ReflexRunner(leaf, observer=FakeObserver())
     assert runner.tick_once() is None
     assert leaf.method_calls("abort") == []
 
 
 def test_tick_once_on_danger_aborts_then_acts_then_notes():
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    director = FakeDirector()
-    runner = ReflexRunner(leaf, director=director)
+    observer = FakeObserver()
+    runner = ReflexRunner(leaf, observer=observer)
 
     event = runner.tick_once()
 
     assert event is not None and event.trigger == "drowning"
-    # Preemption order is the contract: abort FIRST (so the Director's
-    # in-flight primitive resolves aborted:true), then the mitigation.
+    # Preemption order is the contract: abort FIRST (so any in-flight
+    # actuator primitive resolves aborted:true), then the mitigation.
     methods = [m for m, _ in leaf.calls]
     assert methods.index("abort") < methods.index("move_to")
-    assert director.events and director.events[0].trigger == "drowning"
+    assert observer.events and observer.events[0].trigger == "drowning"
 
 
 def test_hp_drop_over_4_across_two_ticks_fires_low_hp_combat():
     leaf = ScriptedStateLeaf([_leaf_state(health=20), _leaf_state(health=14)])
-    director = FakeDirector()
-    runner = ReflexRunner(leaf, director=director)
+    observer = FakeObserver()
+    runner = ReflexRunner(leaf, observer=observer)
 
     assert runner.tick_once() is None  # first tick establishes the baseline
     event = runner.tick_once()
@@ -519,16 +517,16 @@ def test_hp_drop_over_4_across_two_ticks_fires_low_hp_combat():
 
 def test_same_trigger_within_cooldown_still_mitigates_but_counts_once():
     """SAFETY-CRITICAL (review issue 1): the retrigger cooldown exists so
-    "3 firings of the same trigger -> abort the episode" counts DISTINCT
-    dangers, not ticks. It must gate only the count and the Director note.
-    A danger that persists (or recurs -- e.g. the Director walking back
-    toward the creeper 3s after the first flee) must still get the full
+    one continuous danger counts as one firing, not one per tick. It must
+    gate only the count and the observer note. A danger that persists (or
+    recurs -- e.g. Hermes walking the bot back toward the creeper 3s after
+    the first flee) must still get the full
     abort + mitigation on EVERY tick the condition holds; before this fix,
     tick_once returned before the mitigation and the bot died with the
     safety layer deliberately silent."""
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    director = FakeDirector()
-    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=60.0)
+    observer = FakeObserver()
+    runner = ReflexRunner(leaf, observer=observer, retrigger_cooldown=60.0)
 
     first = runner.tick_once()
     second = runner.tick_once()
@@ -540,53 +538,53 @@ def test_same_trigger_within_cooldown_still_mitigates_but_counts_once():
     assert second.counted is False
     assert len(leaf.method_calls("abort")) == 2
     assert len(leaf.method_calls("move_to")) == 2
-    # ...but it is only COUNTED once: the Director sees one note, so one
-    # continuous danger cannot burn the 3-strikes episode-abort budget.
-    assert len(director.events) == 1
+    # ...but it is only COUNTED once: the observer sees one note, so one
+    # continuous danger reads as one firing, not one per tick.
+    assert len(observer.events) == 1
 
 
 def test_cooldown_expiry_makes_the_same_persisting_trigger_count_again():
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    director = FakeDirector()
-    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=0.05)
+    observer = FakeObserver()
+    runner = ReflexRunner(leaf, observer=observer, retrigger_cooldown=0.05)
 
     assert runner.tick_once().counted is True
     time.sleep(0.08)  # cooldown elapses while the danger persists
     assert runner.tick_once().counted is True
-    assert len(director.events) == 2
+    assert len(observer.events) == 2
 
 
 def test_cooldown_zero_lets_the_same_trigger_refire_each_tick():
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    director = FakeDirector()
-    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=0.0)
+    observer = FakeObserver()
+    runner = ReflexRunner(leaf, observer=observer, retrigger_cooldown=0.0)
     for _ in range(3):
         assert runner.tick_once() is not None
-    assert len(director.events) == 3
+    assert len(observer.events) == 3
 
 
 def test_tick_once_survives_a_dead_leaf():
     from mc_agent.leaf_client import LeafTimeoutError
 
     leaf = ScriptedStateLeaf([LeafTimeoutError("'get_world_state' timed out")])
-    runner = ReflexRunner(leaf, director=FakeDirector())
+    runner = ReflexRunner(leaf, observer=FakeObserver())
     assert runner.tick_once() is None  # skipped tick, no crash
 
 
-def test_tick_once_survives_a_raising_director():
-    class ExplodingDirector:
+def test_tick_once_survives_a_raising_observer():
+    class ExplodingObserver:
         def observe_reflex(self, event):
             raise RuntimeError("bookkeeping bug")
 
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    runner = ReflexRunner(leaf, director=ExplodingDirector())
+    runner = ReflexRunner(leaf, observer=ExplodingObserver())
     event = runner.tick_once()
     assert event is not None  # the mitigation still happened
 
 
 def test_runner_thread_ticks_continuously():
     leaf = ScriptedStateLeaf([_leaf_state()])
-    runner = ReflexRunner(leaf, director=FakeDirector(), tick_hz=200)
+    runner = ReflexRunner(leaf, observer=FakeObserver(), tick_hz=200)
     runner.start()
     try:
         time.sleep(0.2)
@@ -600,7 +598,7 @@ def test_runner_reports_liveness_without_offering_a_way_to_stop():
     smoke test checks it outlives a stopped goal). It is read-only on purpose:
     reporting liveness must not become a lifecycle handle."""
     leaf = ScriptedStateLeaf([_leaf_state()])
-    runner = ReflexRunner(leaf, director=FakeDirector(), tick_hz=200)
+    runner = ReflexRunner(leaf, observer=FakeObserver(), tick_hz=200)
     assert runner.is_alive() is False
     runner.start()
     try:
@@ -613,42 +611,13 @@ def test_runner_has_no_mcp_reachable_stop():
     """Spec section 4: reflex is never stoppable, including via the `stop` MCP
     tool. The runner deliberately exposes no stop()/close() control surface."""
     leaf = ScriptedStateLeaf([_leaf_state()])
-    runner = ReflexRunner(leaf, director=FakeDirector())
+    runner = ReflexRunner(leaf, observer=FakeObserver())
     assert not hasattr(runner, "stop")
     assert not hasattr(runner, "close")
 
 
-def test_director_stop_does_not_stop_the_reflex_runner(tmp_path):
-    conn = get_connection(tmp_path / "test.db")
-    run_migrations(conn)
-
-    class SlugLLM:
-        def chat(self, messages, model="auto"):
-            content = messages[-1]["content"]
-            if content.startswith("Reduce the following"):
-                return content.rsplit("\n\n", 1)[-1].strip().lower().replace(" ", "_")[:40]
-            time.sleep(0.05)  # keep the goal alive while we stop it
-            return '{"action": "eat", "params": {}}'
-
-    leaf = ScriptedStateLeaf([_leaf_state()])
-    director = Director(leaf_client=leaf, conn=conn, omniroute=SlugLLM())
-    runner = ReflexRunner(leaf, director=director, tick_hz=200)
-    runner.start()
-    try:
-        result = director.set_goal("get wood")
-        director.stop(result["goal_id"], reason="testing stop isolation")
-        before = len(leaf.method_calls("get_world_state"))
-        time.sleep(0.2)
-        after = len(leaf.method_calls("get_world_state"))
-        assert after > before, "reflex must keep ticking after the Director is stopped"
-        assert director.get_status(result["goal_id"])["state"] == "aborted"
-    finally:
-        runner._shutdown_for_tests()
-        director.wait(result["goal_id"], timeout=5.0)
-
-
 # ---------------------------------------------------------------------------
-# The flagship: reflex preemption of an in-flight Director primitive
+# The flagship: reflex preemption of an in-flight actuator call
 # ---------------------------------------------------------------------------
 
 class PreemptableLeaf:
@@ -687,54 +656,41 @@ class PreemptableLeaf:
             return [(m, p) for (m, p) in self.calls if m == name]
 
 
-def test_reflex_preempts_an_in_flight_director_move(tmp_path):
-    """The whole point of the transport work: a trigger firing during a slow
-    in-flight leaf call must abort it, take the mitigation, and hand control
-    back to the Director as a plain observation on the next planning tick."""
-    conn = get_connection(tmp_path / "test.db")
-    run_migrations(conn)
+def test_reflex_preempts_an_in_flight_actuator_call():
+    """The whole point of the concurrent transport: a trigger firing while a
+    slow actuator call (issued by Hermes over MCP, here simulated by a plain
+    thread) is in flight must abort it, take the mitigation, and record the
+    event for get_status to report."""
     leaf = PreemptableLeaf()
+    log = FakeObserver()
+    runner = ReflexRunner(leaf, observer=log, retrigger_cooldown=60.0)
 
-    prompts = []
+    results = {}
 
-    class PlannerLLM:
-        def chat(self, messages, model="auto"):
-            content = messages[-1]["content"]
-            if content.startswith("Reduce the following"):
-                return content.rsplit("\n\n", 1)[-1].strip().lower().replace(" ", "_")[:40]
-            prompts.append(content)
-            if len(prompts) == 1:
-                return '{"action": "move_to", "params": {"x": 100, "y": 64, "z": 100}}'
-            return '{"action": "done", "params": {"success": true, "summary": "ok"}}'
+    def actuate():
+        # What the move_to MCP tool does: a blocking leaf call.
+        results["move"] = leaf.call("move_to", {"x": 100, "y": 64, "z": 100})
 
-    director = Director(leaf_client=leaf, conn=conn, omniroute=PlannerLLM())
-    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=60.0)
-
-    result = director.set_goal("get wood")
-    goal_id = result["goal_id"]
-
-    # Wait until the Director's move_to is genuinely in flight, then make the
-    # world dangerous and run a reflex tick from this (different) thread.
-    assert leaf.move_started.wait(timeout=5.0)
-    leaf.dangerous = True
-    event = runner.tick_once()
-    leaf.dangerous = False
+    mover = threading.Thread(target=actuate)
+    mover.start()
+    try:
+        # Wait until the actuator call is genuinely in flight, then make the
+        # world dangerous and run a reflex tick from this (different) thread.
+        assert leaf.move_started.wait(timeout=5.0)
+        leaf.dangerous = True
+        event = runner.tick_once()
+        leaf.dangerous = False
+    finally:
+        mover.join(timeout=10.0)
 
     assert event is not None and event.trigger == "drowning"
 
-    director.wait(goal_id, timeout=10.0)
-    assert director.get_status(goal_id)["state"] == "done"
+    # The in-flight call resolved honestly as aborted, not as success.
+    assert results["move"]["aborted"] is True
+    assert results["move"]["arrived"] is False
 
-    # The Director's in-flight call resolved aborted:true and was recorded as
-    # an observation, not a failure.
-    rt = director._goals[goal_id]
-    move_step = next(s for s in rt.steps if s["action"] == "move_to")
-    assert move_step["result"]["aborted"] is True
-    assert move_step["result"]["arrived"] is False
-
-    # Control returned via the next planning prompt, as a plain observation.
-    assert len(prompts) >= 2
-    assert "drowning" in prompts[1]
+    # The firing reached the observer, so get_status can report it.
+    assert log.events and log.events[0].trigger == "drowning"
 
     # Preemption order held: abort reached the leaf before the mitigation.
     methods = [m for m, _ in leaf.calls]
@@ -743,3 +699,56 @@ def test_reflex_preempts_an_in_flight_director_move(tmp_path):
         i for i, (m, p) in enumerate(leaf.calls) if m == "move_to" and p.get("x") != 100
     )
     assert abort_idx < mitigation_idx
+
+
+# ---------------------------------------------------------------------------
+# ReflexEventLog: the observer that replaces the Director as the consumer of
+# reflex notes. get_status reads recent() back out so Hermes can see what the
+# safety layer did while it wasn't looking.
+# ---------------------------------------------------------------------------
+
+from mc_agent.reflex import ReflexEvent, ReflexEventLog, event_to_note
+
+
+def test_event_log_records_counted_firings_via_runner():
+    leaf = ScriptedStateLeaf([_leaf_state(air=2)])
+    log = ReflexEventLog()
+    runner = ReflexRunner(leaf, observer=log)
+
+    runner.tick_once()
+
+    notes = log.recent()
+    assert len(notes) == 1
+    assert notes[0]["trigger"] == "drowning"
+    assert notes[0]["action_taken"] == "surface"
+    assert "timestamp" in notes[0] and "position" in notes[0]
+
+
+def test_event_log_recent_returns_newest_last_and_respects_n():
+    log = ReflexEventLog()
+    for i in range(4):
+        log.observe_reflex(ReflexEvent(
+            trigger=f"t{i}", action_taken="a", position={"x": 0, "y": 0, "z": 0}))
+    notes = log.recent(n=2)
+    assert [e["trigger"] for e in notes] == ["t2", "t3"]
+
+
+def test_event_log_is_bounded():
+    log = ReflexEventLog(maxlen=3)
+    for i in range(10):
+        log.observe_reflex(ReflexEvent(
+            trigger=f"t{i}", action_taken="a", position={"x": 0, "y": 0, "z": 0}))
+    assert [e["trigger"] for e in log.recent(n=99)] == ["t7", "t8", "t9"]
+
+
+def test_event_to_note_is_json_serializable_and_carries_the_action_result():
+    import json
+    event = ReflexEvent(
+        trigger="drowning", action_taken="surface",
+        position={"x": 1, "y": 2, "z": 3},
+        action_result={"arrived": False, "aborted": True},
+    )
+    note = event_to_note(event)
+    json.dumps(note)  # must not raise
+    assert note["action_result"] == {"arrived": False, "aborted": True}
+    assert note["trigger"] == "drowning"

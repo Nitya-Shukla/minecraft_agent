@@ -11,7 +11,7 @@ import assert from 'node:assert'
 import { PassThrough } from 'node:stream'
 import readline from 'node:readline'
 import { Vec3 } from 'vec3'
-import { get_world_state, abort, move_to, mine, craft } from '../primitives.mjs'
+import { get_world_state, abort, move_to, mine, craft, find_blocks, NOTABLE_CACHE_TTL_MS } from '../primitives.mjs'
 import { attachRpc } from '../index.mjs'
 
 function stubBot(entities, overrides = {}) {
@@ -448,4 +448,242 @@ test('craft counts pre-existing stacks correctly (delta, not total)', async () =
   const res = await craft(bot, { item: 'stick', count: 1 })
   assert.strictEqual(res.crafted, true)
   assert.strictEqual(res.count, 4) // NOT 14
+})
+
+// --- find_blocks: targeted block search (perception gap fix) ---
+// A live run proved the agent was blind to blocks: get_world_state carried no
+// block info, so the model guessed coordinates to mine. find_blocks is the
+// targeted search: names in, nearest-first positions out, unknown names
+// reported rather than thrown.
+
+function blockSearchBot({ positions = [], blockAtImpl = null, feet = new Vec3(0.5, 64, 0.5) } = {}) {
+  // Registry with a handful of 1.21.4-ish blocks; ids are arbitrary but stable.
+  const blocksByName = {
+    oak_log: { id: 100, name: 'oak_log' },
+    birch_log: { id: 101, name: 'birch_log' },
+    crafting_table: { id: 102, name: 'crafting_table' },
+    water: { id: 103, name: 'water' },
+    iron_ore: { id: 104, name: 'iron_ore' },
+    stone: { id: 1, name: 'stone' },
+    dirt: { id: 2, name: 'dirt' },
+  }
+  const idToName = new Map(Object.values(blocksByName).map((b) => [b.id, b.name]))
+  const findBlocksCalls = []
+  const bot = {
+    entity: { position: feet },
+    registry: { blocksByName },
+    findBlocks: (opts) => {
+      findBlocksCalls.push(opts)
+      return positions.map(([x, y, z]) => new Vec3(x, y, z))
+    },
+    // Default: every found position really is the block the caller placed
+    // there via `positions` [{x,y,z,name}]. Tests override for race cases.
+    blockAt: blockAtImpl || ((p) => {
+      const hit = positions.find(([x, y, z]) => x === p.x && y === p.y && z === p.z)
+      if (!hit) return null
+      const name = hit[3] || 'oak_log'
+      return { name, type: blocksByName[name].id }
+    }),
+  }
+  return { bot, findBlocksCalls }
+}
+
+test('find_blocks accepts a single name string and sorts nearest-first with distance from the feet', async () => {
+  // Stub returns positions deliberately NOT sorted by distance from the
+  // bot's actual feet, to prove find_blocks re-sorts rather than trusting
+  // mineflayer's floored-point ordering.
+  const { bot } = blockSearchBot({ positions: [[10, 64, 0, 'oak_log'], [2, 64, 0, 'oak_log']] })
+  const res = await find_blocks(bot, { names: 'oak_log' })
+
+  assert.deepStrictEqual(res.unknown_names, [])
+  assert.strictEqual(res.blocks.length, 2)
+  assert.deepStrictEqual(res.blocks[0].position, { x: 2, y: 64, z: 0 })
+  assert.deepStrictEqual(res.blocks[1].position, { x: 10, y: 64, z: 0 })
+  assert.strictEqual(res.blocks[0].name, 'oak_log')
+  // Feet at (0.5, 64, 0.5): distance to (2,64,0) is sqrt(1.5^2 + 0.5^2).
+  assert.strictEqual(res.blocks[0].distance, Math.round(Math.hypot(1.5, 0.5) * 100) / 100)
+  assert.ok(res.blocks[0].distance < res.blocks[1].distance)
+})
+
+test('find_blocks resolves names to registry ids and passes a matching function with the defaults', async () => {
+  const { bot, findBlocksCalls } = blockSearchBot({})
+  await find_blocks(bot, { names: ['oak_log', 'birch_log'] })
+
+  assert.strictEqual(findBlocksCalls.length, 1)
+  const opts = findBlocksCalls[0]
+  assert.strictEqual(opts.maxDistance, 32) // default radius
+  assert.strictEqual(opts.count, 16) // default count
+  assert.strictEqual(typeof opts.matching, 'function')
+  // The matcher works on block TYPE ids resolved from the registry.
+  assert.strictEqual(opts.matching({ type: 100 }), true) // oak_log
+  assert.strictEqual(opts.matching({ type: 101 }), true) // birch_log
+  assert.strictEqual(opts.matching({ type: 1 }), false) // stone
+  assert.strictEqual(opts.matching(null), false) // unloaded -> not a match, not a throw
+})
+
+test('find_blocks reports unrecognized names in unknown_names instead of throwing', async () => {
+  const { bot, findBlocksCalls } = blockSearchBot({ positions: [[3, 64, 0, 'oak_log']] })
+  const res = await find_blocks(bot, { names: ['oak_log', 'definitely_not_a_block'] })
+
+  assert.deepStrictEqual(res.unknown_names, ['definitely_not_a_block'])
+  // The known name is still searched for.
+  assert.strictEqual(findBlocksCalls.length, 1)
+  assert.strictEqual(res.blocks.length, 1)
+  assert.strictEqual(res.blocks[0].name, 'oak_log')
+})
+
+test('find_blocks with only unknown names returns empty blocks and skips the search entirely', async () => {
+  const { bot, findBlocksCalls } = blockSearchBot({})
+  const res = await find_blocks(bot, { names: ['not_a_block', 'also_fake'] })
+
+  assert.deepStrictEqual(res, { blocks: [], unknown_names: ['not_a_block', 'also_fake'] })
+  assert.strictEqual(findBlocksCalls.length, 0)
+})
+
+test('find_blocks clamps radius to 64 and count to a sane range', async () => {
+  // The scan runs concurrently with a 10 Hz safety loop; an unbounded radius
+  // would starve it. Clamp, do not error.
+  const { bot, findBlocksCalls } = blockSearchBot({})
+  await find_blocks(bot, { names: 'oak_log', radius: 500, count: 100000 })
+  assert.strictEqual(findBlocksCalls[0].maxDistance, 64)
+  assert.strictEqual(findBlocksCalls[0].count, 256)
+
+  await find_blocks(bot, { names: 'oak_log', radius: -3, count: 0 })
+  assert.strictEqual(findBlocksCalls[1].maxDistance, 1)
+  assert.strictEqual(findBlocksCalls[1].count, 1)
+
+  // Non-numeric garbage falls back to the defaults rather than erroring.
+  await find_blocks(bot, { names: 'oak_log', radius: 'huge', count: null })
+  assert.strictEqual(findBlocksCalls[2].maxDistance, 32)
+  assert.strictEqual(findBlocksCalls[2].count, 16)
+})
+
+test('find_blocks with no matches returns empty arrays, never an error', async () => {
+  const { bot } = blockSearchBot({ positions: [] })
+  const res = await find_blocks(bot, { names: ['oak_log', 'birch_log'], radius: 8 })
+  assert.deepStrictEqual(res, { blocks: [], unknown_names: [] })
+})
+
+test('find_blocks skips a found position whose block can no longer be read (unloaded mid-scan)', async () => {
+  const { bot } = blockSearchBot({
+    positions: [[3, 64, 0], [5, 64, 0]],
+    blockAtImpl: (p) => (p.x === 3 ? { name: 'oak_log', type: 100 } : null),
+  })
+  const res = await find_blocks(bot, { names: 'oak_log' })
+  assert.strictEqual(res.blocks.length, 1)
+  assert.deepStrictEqual(res.blocks[0].position, { x: 3, y: 64, z: 0 })
+})
+
+// --- notable_blocks in get_world_state: ambient block awareness ---
+// get_world_state is the agent's only ambient perception and is polled at
+// 10 Hz by the safety loop, so this must be cheap and must never throw.
+
+function notableStubBot({ positions = [], names = {}, registryExtra = {} } = {}) {
+  const blocksByName = {
+    oak_log: { id: 100, name: 'oak_log' },
+    birch_log: { id: 101, name: 'birch_log' },
+    crafting_table: { id: 102, name: 'crafting_table' },
+    water: { id: 103, name: 'water' },
+    iron_ore: { id: 104, name: 'iron_ore' },
+    stone: { id: 1, name: 'stone' },
+    dirt: { id: 2, name: 'dirt' },
+    ...registryExtra,
+  }
+  const findBlocksCalls = []
+  const bot = stubBot({}, {
+    registry: { blocksByName },
+    findBlocks: (opts) => {
+      findBlocksCalls.push(opts)
+      return positions.map(([x, y, z]) => new Vec3(x, y, z))
+    },
+    blockAt: (p) => {
+      // Ground under the feet for distance_to_ground_below, plus the
+      // caller-provided notable blocks.
+      const key = `${p.x},${p.y},${p.z}`
+      if (names[key]) return { name: names[key], type: (blocksByName[names[key]] || {}).id }
+      if (p.y === 63) return { boundingBox: 'block', name: 'stone' }
+      return { boundingBox: 'empty', name: 'air' }
+    },
+  })
+  return { bot, findBlocksCalls }
+}
+
+test('get_world_state reports notable_blocks as name -> count within the ambient radius', () => {
+  const { bot, findBlocksCalls } = notableStubBot({
+    positions: [[3, 64, 0], [4, 64, 0], [5, 64, 0]],
+    names: { '3,64,0': 'oak_log', '4,64,0': 'oak_log', '5,64,0': 'crafting_table' },
+  })
+  const state = get_world_state(bot)
+
+  assert.deepStrictEqual(state.notable_blocks, { oak_log: 2, crafting_table: 1 })
+  // Cheap scan: modest radius, capped match count.
+  assert.strictEqual(findBlocksCalls.length, 1)
+  assert.ok(findBlocksCalls[0].maxDistance <= 16)
+  assert.ok(findBlocksCalls[0].count <= 128)
+})
+
+test('the notable matcher includes logs, ores, water and utility blocks but excludes stone and dirt', () => {
+  const { bot, findBlocksCalls } = notableStubBot({})
+  get_world_state(bot)
+
+  const matching = findBlocksCalls[0].matching
+  assert.strictEqual(typeof matching, 'function')
+  assert.strictEqual(matching({ type: 100 }), true) // oak_log
+  assert.strictEqual(matching({ type: 104 }), true) // iron_ore
+  assert.strictEqual(matching({ type: 103 }), true) // water
+  assert.strictEqual(matching({ type: 102 }), true) // crafting_table
+  assert.strictEqual(matching({ type: 1 }), false) // stone: noise
+  assert.strictEqual(matching({ type: 2 }), false) // dirt: noise
+  assert.strictEqual(matching(null), false) // unloaded -> no throw
+})
+
+test('notable_blocks degrades to {} when the block scan throws, and the rest of the state survives', () => {
+  const bot = stubBot({}, {
+    registry: { blocksByName: { oak_log: { id: 100, name: 'oak_log' } } },
+    findBlocks: () => { throw new Error('chunk not loaded') },
+  })
+  const state = get_world_state(bot)
+  assert.deepStrictEqual(state.notable_blocks, {})
+  assert.deepStrictEqual(state.position, { x: 0, y: 64, z: 0 })
+  assert.strictEqual(state.health, 20)
+})
+
+test('notable_blocks is {} when the bot has no findBlocks/registry (never a throw)', () => {
+  const state = get_world_state(stubBot({}))
+  assert.deepStrictEqual(state.notable_blocks, {})
+})
+
+test('notable_blocks is cached briefly so the 10 Hz safety loop does not rescan every call', () => {
+  const { bot, findBlocksCalls } = notableStubBot({
+    positions: [[3, 64, 0]],
+    names: { '3,64,0': 'oak_log' },
+  })
+
+  const first = get_world_state(bot)
+  const second = get_world_state(bot)
+  assert.deepStrictEqual(first.notable_blocks, { oak_log: 1 })
+  assert.deepStrictEqual(second.notable_blocks, { oak_log: 1 })
+  // Two back-to-back calls, ONE scan: the second is served from the cache.
+  assert.strictEqual(findBlocksCalls.length, 1)
+
+  // Staleness is bounded: once the TTL passes, the world is rescanned.
+  const realNow = Date.now
+  try {
+    const t0 = realNow()
+    Date.now = () => t0 + NOTABLE_CACHE_TTL_MS + 1
+    get_world_state(bot)
+    assert.strictEqual(findBlocksCalls.length, 2)
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('the notable_blocks cache is per-bot, not global', () => {
+  const a = notableStubBot({ positions: [[3, 64, 0]], names: { '3,64,0': 'oak_log' } })
+  const b = notableStubBot({ positions: [[3, 64, 0]], names: { '3,64,0': 'water' } })
+
+  assert.deepStrictEqual(get_world_state(a.bot).notable_blocks, { oak_log: 1 })
+  assert.deepStrictEqual(get_world_state(b.bot).notable_blocks, { water: 1 })
+  assert.strictEqual(a.findBlocksCalls.length, 1)
+  assert.strictEqual(b.findBlocksCalls.length, 1)
 })

@@ -291,9 +291,9 @@ def test_reflex_runner_preempts_a_real_in_flight_move_to():
     completion or timing out, (3) execute a real flee mitigation that
     measurably increases distance from the creeper.
 
-    ReflexRunner is constructed without a Director on purpose: the handoff
-    note (observe_reflex -> next planning prompt) is covered by unit tests
-    and needs no live server; what ONLY a live server can prove is the
+    ReflexRunner is constructed without an observer on purpose: the handoff
+    note (observe_reflex -> ReflexEventLog -> get_status) is covered by unit
+    tests and needs no live server; what ONLY a live server can prove is the
     transport-level preemption of a genuinely in-flight pathfinder call.
     """
     import threading
@@ -335,14 +335,14 @@ def test_reflex_runner_preempts_a_real_in_flight_move_to():
         assert "Summoned new Creeper" in response, response
         time.sleep(0.5)  # let the entity reach the bot's world model
 
-        runner = ReflexRunner(client, director=None)
+        runner = ReflexRunner(client, observer=None)
         event = runner.tick_once()
 
         # The real hostile tripped the real trigger through the real adapter.
         assert event is not None, "reflex tick saw no danger despite a creeper at 2 blocks"
         assert event.trigger == "hostile_nearby"
 
-        # The Director-side call resolved promptly and honestly: aborted, not
+        # The caller-side call resolved promptly and honestly: aborted, not
         # arrived, not a LeafTimeoutError.
         mover.join(timeout=10.0)
         assert not mover.is_alive(), "in-flight move_to did not resolve after abort"

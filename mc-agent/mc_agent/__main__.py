@@ -1,8 +1,6 @@
 """Runnable entrypoint: wire the real components together and serve MCP over stdio.
 
-`mcp_server.build_server(director)` builds the tool surface but nothing was ever
-constructing a `Director` or running the server, so Hermes had no way to start
-this. Run it with either:
+Run it with either:
 
     uv run python -m mc_agent
     uv run mc-agent          # via [project.scripts] in pyproject.toml
@@ -12,6 +10,14 @@ process's stdin/stdout. NOTHING ELSE MAY WRITE TO STDOUT while serving --
 `stdio_server()` points fd 1 at stderr for the duration precisely so stray
 prints miss the wire, but code that captured `sys.stdout` earlier could still
 corrupt the stream. Log to stderr.
+
+What gets wired (there is no Director any more -- Hermes is the agent):
+  * LeafClient -> the mc-leaf Node executor (spawned, bot logs into the server)
+  * SQLite memory DB, opened and migrated (failures + signature_cache only)
+  * OmniRouteClient -- used ONLY for signature normalization in the failure index
+  * ReflexEventLog + ReflexRunner -- the in-process safety layer, started here,
+    unstoppable per spec section 4
+  * the MCP tool surface over all of the above, served on stdio
 """
 
 import asyncio
@@ -22,29 +28,28 @@ from pathlib import Path
 from mcp.server.stdio import stdio_server
 
 from mc_agent.config import LEAF_DIR, MEMORY_DB_PATH
-from mc_agent.director import Director
 from mc_agent.leaf_client import LeafClient
-from mc_agent.mcp_server import build_server
+from mc_agent.mcp_server import ToolDeps, build_server
 from mc_agent.memory.db import get_connection, run_migrations
 from mc_agent.omniroute_client import OmniRouteClient
-from mc_agent.reflex import ReflexRunner
+from mc_agent.reflex import ReflexEventLog, ReflexRunner
 
 log = logging.getLogger("mc_agent")
 
 
-def build_director(
+def build_deps(
     db_path: Path | None = None,
     leaf_dir: Path | None = None,
     start_leaf: bool = True,
-) -> tuple[Director, LeafClient, ReflexRunner]:
-    """Construct the real dependencies, the Director over them, and the
-    ReflexRunner over the same leaf and director.
+) -> tuple[ToolDeps, LeafClient, ReflexRunner]:
+    """Construct the real dependencies for the tool surface, plus the
+    ReflexRunner over the same leaf.
 
     Returns the LeafClient alongside so the caller can shut the Node
-    subprocess down, and the ReflexRunner so the caller can start it once the
-    leaf is live. The runner is only STARTED when the leaf is (each reflex
-    tick is a leaf call, and LeafClient auto-respawns Node on call, so ticking
-    without start_leaf would spawn a bot connection nobody asked for).
+    subprocess down, and the ReflexRunner so the caller can assert on it. The
+    runner is only STARTED when the leaf is (each reflex tick is a leaf call,
+    and LeafClient auto-respawns Node on call, so ticking without start_leaf
+    would spawn a bot connection nobody asked for).
 
     `start_leaf=False` exists so the wiring can be exercised in a unit test
     without spawning Node and connecting to a live Minecraft server.
@@ -56,18 +61,21 @@ def build_director(
     conn = get_connection(db_path or MEMORY_DB_PATH)
     run_migrations(conn)
 
+    # ONLY for signature normalization in the failure index (goal/approach
+    # text -> stable slug). No planning LLM calls happen in this process.
     omniroute = OmniRouteClient()
 
-    director = Director(leaf_client=leaf, conn=conn, omniroute=omniroute)
     # The safety layer (spec section 4): ticks continuously on its own daemon
-    # thread, preempts the Director via the abort primitive, and is never
-    # stopped by anything — including the stop MCP tool, which only reaches
-    # director.stop(). It dies only with the process.
-    runner = ReflexRunner(leaf, director=director)
+    # thread, preempts in-flight actuator calls via the abort primitive, and
+    # is never stopped by anything. It dies only with the process. Counted
+    # firings land in the event log, which get_status reports to Hermes.
+    reflex_log = ReflexEventLog()
+    runner = ReflexRunner(leaf, observer=reflex_log)
     if start_leaf:
         runner.start()
 
-    return director, leaf, runner
+    deps = ToolDeps(leaf=leaf, conn=conn, omniroute=omniroute, reflex_log=reflex_log)
+    return deps, leaf, runner
 
 
 async def _serve(server) -> None:
@@ -78,8 +86,8 @@ async def _serve(server) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
-    director, leaf, _runner = build_director()
-    server = build_server(director)
+    deps, leaf, _runner = build_deps()
+    server = build_server(deps)
     log.info("mc-agent MCP server ready on stdio (leaf dir: %s); reflex ticking", LEAF_DIR)
     try:
         asyncio.run(_serve(server))

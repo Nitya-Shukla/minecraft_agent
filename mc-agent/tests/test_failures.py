@@ -224,3 +224,54 @@ def test_conn_backed_cache_survives_across_clients(tmp_path):
     second = normalize_goal(fresh_client, "get iron gear", conn=conn)
     assert first == second
     assert fresh_client.calls == 0  # answered from the signature_cache table
+
+
+# ---------------------------------------------------------------------------
+# Approach-keyed lookup: the structural hard block on the actuator tools.
+#
+# An actuator call arrives labeled with an approach but NO goal (the tool has
+# no goal concept any more — Hermes holds the goal). The block must therefore
+# be resolvable from the approach signature alone: hard-blocked under ANY goal
+# means refused, and the refusal must carry the prior failures so the agent
+# can be told exactly why.
+# ---------------------------------------------------------------------------
+
+from mc_agent.memory.failures import lookup_approach_blockers, is_approach_hard_blocked
+
+
+def test_lookup_approach_blockers_finds_rows_across_goals(tmp_path):
+    conn = _conn(tmp_path)
+    record_failure(conn, "get_iron_gear", "mine_at_spawn_y11", cause="died to lava", evidence={})
+    record_failure(conn, "get_diamonds", "mine_at_spawn_y11", cause="died to lava again", evidence={})
+    record_failure(conn, "get_iron_gear", "trade_with_villager", cause="no villager", evidence={})
+
+    rows = lookup_approach_blockers(conn, "mine_at_spawn_y11")
+    assert {r["goal_signature"] for r in rows} == {"get_iron_gear", "get_diamonds"}
+    assert all(r["approach_signature"] == "mine_at_spawn_y11" for r in rows)
+
+
+def test_is_approach_hard_blocked_across_any_goal(tmp_path):
+    conn = _conn(tmp_path)
+    for _ in range(HARD_BLOCK_THRESHOLD):
+        record_failure(conn, "get_iron_gear", "mine_at_spawn_y11", cause="died to lava", evidence={})
+    record_failure(conn, "get_diamonds", "dig_straight_down", cause="fell in cave", evidence={})
+
+    assert is_approach_hard_blocked(conn, "mine_at_spawn_y11") is True
+    assert is_approach_hard_blocked(conn, "dig_straight_down") is False  # 1 < threshold
+    assert is_approach_hard_blocked(conn, "never_seen") is False
+
+
+def test_explain_failure_can_narrow_to_one_approach(tmp_path):
+    conn = _conn(tmp_path)
+    for _ in range(HARD_BLOCK_THRESHOLD):
+        record_failure(conn, "get_iron_gear", "mine_at_spawn_y11", cause="died to lava", evidence={})
+    record_failure(conn, "get_iron_gear", "trade_with_villager", cause="no villager", evidence={})
+
+    narrowed = explain_failure(conn, "get_iron_gear", approach_signature="trade_with_villager")
+    assert narrowed["times_seen"] == 1
+    assert narrowed["hard_blocked"] is False
+    assert narrowed["causes"] == ["no villager"]
+
+    aggregate = explain_failure(conn, "get_iron_gear")
+    assert aggregate["times_seen"] == HARD_BLOCK_THRESHOLD + 1
+    assert aggregate["hard_blocked"] is True

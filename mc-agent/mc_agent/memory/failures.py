@@ -42,11 +42,36 @@ def is_hard_blocked(conn: sqlite3.Connection, goal_signature: str, approach_sign
     return bool(row and row["times_seen"] >= HARD_BLOCK_THRESHOLD)
 
 
-def explain_failure(conn: sqlite3.Connection, goal_signature: str) -> dict:
+def explain_failure(conn: sqlite3.Connection, goal_signature: str,
+                    approach_signature: str | None = None) -> dict:
     rows = lookup_blockers(conn, goal_signature)
+    if approach_signature is not None:
+        rows = [r for r in rows if r["approach_signature"] == approach_signature]
     total_seen = sum(r["times_seen"] for r in rows)
     return {
         "times_seen": total_seen,
         "hard_blocked": any(r["times_seen"] >= HARD_BLOCK_THRESHOLD for r in rows),
         "causes": [r["cause"] for r in rows],
     }
+
+
+# ---------------------------------------------------------------------------
+# Approach-keyed lookup: backs the structural hard block on the actuator MCP
+# tools. An actuator call carries an approach label but no goal (the goal
+# lives in Hermes now), so the block resolves from the approach alone:
+# hard-blocked under ANY goal means refused.
+# ---------------------------------------------------------------------------
+
+def lookup_approach_blockers(conn: sqlite3.Connection, approach_signature: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM failures WHERE approach_signature=?", (approach_signature,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def is_approach_hard_blocked(conn: sqlite3.Connection, approach_signature: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM failures WHERE approach_signature=? AND times_seen >= ? LIMIT 1",
+        (approach_signature, HARD_BLOCK_THRESHOLD),
+    ).fetchone()
+    return row is not None

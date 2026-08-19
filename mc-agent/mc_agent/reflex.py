@@ -1,3 +1,4 @@
+import collections
 import logging
 import threading
 import time
@@ -42,9 +43,9 @@ class ReflexEvent:
     action_result: dict | None = None
     # False when this firing landed inside the retrigger cooldown: the danger
     # was still mitigated (abort + leaf action ran), but it was NOT handed to
-    # the Director as a note -- one continuous danger counts once toward the
-    # "3 firings of the same trigger -> abort the episode" rule, while the
-    # mitigation itself runs on every tick the condition holds.
+    # the observer as a note -- one continuous danger counts once in the
+    # event log, while the mitigation itself runs on every tick the
+    # condition holds.
     counted: bool = True
 
 
@@ -178,7 +179,7 @@ class Reflex:
             # Capture, don't discard: the leaf's return value is the only place
             # the truth about whether the mitigation worked exists (e.g.
             # move_to's {"arrived": false} when pathfinder found no path). A
-            # consumer -- Director.note_reflex_event, a live loop, a test --
+            # consumer -- the ReflexEventLog, a live loop, a test --
             # needs it to tell "fled successfully" from "tried to flee and
             # didn't move".
             event.action_result = result if isinstance(result, dict) else None
@@ -285,9 +286,10 @@ class ReflexRunner:
 
     Per tick: read world state from the leaf (short timeout -- a stale answer
     is useless to a safety layer, skip and read fresh next tick), enrich it,
-    check the trigger table, and on a firing: call `abort` (preemption -- the
-    Director's in-flight move_to/mine resolves with aborted:true), take the
-    mitigation, then hand the note to the Director as a plain observation via
+    check the trigger table, and on a firing: call `abort` (preemption -- any
+    in-flight actuator call, e.g. a move_to Hermes issued over MCP, resolves
+    with aborted:true), take the mitigation, then hand the note to the
+    observer (the ReflexEventLog that get_status reports from) via
     observe_reflex(). Calls no LLM and touches no memory directly.
 
     NEVER STOPPABLE: deliberately no stop()/close() method -- the spec is
@@ -297,20 +299,18 @@ class ReflexRunner:
     spinning threads; production code must never call it.
 
     Retrigger cooldown: after a firing, the same trigger is not COUNTED (no
-    Director note) for `retrigger_cooldown` seconds so one continuous danger
-    counts as one firing. Without it, "3 firings of the same trigger ->
-    episode aborted" (Director.note_reflex_event) would trip within 3 ticks
-    of any danger the mitigation takes longer than that to clear. The
+    observer note) for `retrigger_cooldown` seconds so one continuous danger
+    reads as one firing in the event log, not one entry per tick. The
     mitigation itself is NEVER suppressed: abort + the mitigating primitive
     run on every tick the condition holds. A *different* trigger firing is
     never suppressed in any way.
     """
 
-    def __init__(self, leaf_client, director=None, reflex: Reflex | None = None,
+    def __init__(self, leaf_client, observer=None, reflex: Reflex | None = None,
                  tick_hz: float | None = None,
                  retrigger_cooldown: float | None = None):
         self._leaf = leaf_client
-        self._director = director
+        self._observer = observer
         self._reflex = reflex or Reflex(leaf_client)
         hz = tick_hz if tick_hz is not None else config.REFLEX_TICK_HZ
         self._interval = 1.0 / hz
@@ -367,10 +367,10 @@ class ReflexRunner:
         if event is None:
             return None
 
-        # The cooldown gates ONLY the count and the Director note, never the
-        # mitigation (review issue 1, safety-critical): a danger that persists
-        # or recurs inside the window -- e.g. the Director walking back toward
-        # the creeper 3s after the first flee -- must still be aborted and
+        # The cooldown gates ONLY the count and the observer note, never the
+        # mitigation (safety-critical): a danger that persists or recurs
+        # inside the window -- e.g. Hermes walking the bot back toward the
+        # creeper 3s after the first flee -- must still be aborted and
         # mitigated on every tick the condition holds. Returning early here
         # used to leave the safety layer deliberately silent while a 1.5s
         # creeper fuse burned down.
@@ -381,9 +381,9 @@ class ReflexRunner:
         if event.counted:
             self._last_fired[event.trigger] = now
 
-        # Preempt FIRST: the abort makes the Director's in-flight primitive
-        # resolve promptly (aborted:true) so the mitigation isn't fighting a
-        # still-running pathfinder goal.
+        # Preempt FIRST: the abort makes any in-flight actuator primitive
+        # (issued by Hermes over MCP) resolve promptly (aborted:true) so the
+        # mitigation isn't fighting a still-running pathfinder goal.
         try:
             self._leaf.call("abort", {}, timeout=config.REFLEX_STATE_TIMEOUT)
         except Exception:  # noqa: BLE001 -- still mitigate even if abort failed
@@ -391,11 +391,11 @@ class ReflexRunner:
 
         self._reflex.act(event)
 
-        if event.counted and self._director is not None:
+        if event.counted and self._observer is not None:
             try:
-                self._director.observe_reflex(event)
+                self._observer.observe_reflex(event)
             except Exception:  # noqa: BLE001 -- bookkeeping must not stop mitigation
-                log.exception("director bookkeeping raised on reflex note")
+                log.exception("observer bookkeeping raised on reflex note")
         return event
 
     def _shutdown_for_tests(self) -> None:
@@ -404,3 +404,44 @@ class ReflexRunner:
         self._test_shutdown.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# The observer: a bounded record of what the safety layer did
+# ---------------------------------------------------------------------------
+
+def event_to_note(event: ReflexEvent) -> dict:
+    """A ReflexEvent as a JSON-serializable note for the MCP get_status tool."""
+    return {
+        "trigger": event.trigger,
+        "action_taken": event.action_taken,
+        "position": event.position,
+        "threat_position": event.threat_position,
+        "action_result": event.action_result,
+        "timestamp": event.timestamp,
+    }
+
+
+class ReflexEventLog:
+    """Thread-safe, bounded log of counted reflex firings.
+
+    This replaces the Director as the consumer of reflex notes: the runner
+    calls observe_reflex() on every counted firing (see the retrigger-cooldown
+    rules on ReflexRunner), and the MCP get_status tool reads recent() back
+    out so Hermes can see what the safety layer did while it wasn't looking.
+    Appends happen on the reflex thread; reads on the MCP thread.
+    """
+
+    def __init__(self, maxlen: int = 50):
+        self._events: collections.deque = collections.deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+
+    def observe_reflex(self, event: ReflexEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+
+    def recent(self, n: int = 5) -> list[dict]:
+        """The last `n` counted firings, oldest first, as JSON-ready notes."""
+        with self._lock:
+            events = list(self._events)
+        return [event_to_note(e) for e in events[-n:]] if n > 0 else []

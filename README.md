@@ -1,60 +1,114 @@
 # mc-agent
 
-An AI agent that plays Minecraft as a Mineflayer bot, commanded through
-[Hermes](https://github.com/NousResearch/hermes) over MCP and powered by LLMs
-routed through a local OmniRoute gateway. It reads the world as structured data
-(blocks, entities, inventory — never pixels), takes goals from a human in chat
-rather than inventing its own curriculum, survives short-timescale threats via a
-non-LLM reflex layer (LLM turns are far too slow for combat/fall/drowning
-reactions), and remembers what it has tried so a failed approach seen three
-times is structurally blocked from being tried again.
+Minecraft **tools** for [Hermes Agent](https://github.com/NousResearch/hermes-agent),
+exposed over MCP. Hermes is the agent — it plans, remembers, converses, and
+improves its own skills. mc-agent is deliberately not an agent any more: it is
+the set of things Hermes cannot do from chat:
 
-Design spec: [`docs/superpowers/specs/2026-08-18-mc-agent-design.md`](docs/superpowers/specs/2026-08-18-mc-agent-design.md).
-Implementation plan and build history:
-[`docs/superpowers/plans/2026-08-18-mc-agent-implementation.md`](docs/superpowers/plans/2026-08-18-mc-agent-implementation.md).
+1. **Actuation & perception** — a thin, honest pass-through to a Mineflayer
+   bot (`mc-leaf`) that reads the world as structured data (blocks, entities,
+   inventory — never pixels).
+2. **A reflex safety layer** — 10 Hz, in-process, no LLM. A creeper fuse is
+   1.5 s; no chat round-trip reacts in time. It preempts in-flight actions and
+   mitigates (flee/surface/eat) on its own, and is never stoppable.
+3. **A structural failure index** — approaches that failed 3+ times are
+   *hard-blocked*: the actuator tools themselves refuse to execute them, with
+   the prior failures named. Hermes has memory; it does not have a hard block.
+
+An earlier iteration of this repo was a full second agent (its own
+plan/act/observe loop, episodic memory, facts, and a skills store) behind six
+coarse MCP tools. That was deleted deliberately: Hermes does all of it
+natively and better (native tool calling, agent-curated memory with
+cross-session recall, self-improving skills). Design spec for the original
+system: [`docs/superpowers/specs/2026-08-18-mc-agent-design.md`](docs/superpowers/specs/2026-08-18-mc-agent-design.md)
+(its §2 four-process architecture and §5 six-tool surface are superseded by
+this README; §4 reflex and §3's failure-index idea live on).
 
 ## Status
 
-All layers are implemented and unit-tested end-to-end against fakes: the
-Mineflayer leaf and its primitives (including `abort` for preemption), the MCP
-tool surface, the SQLite memory layer, the Director's plan/act/observe loop,
-and the Reflex safety loop.
-
-- `set_goal` now actually drives the goal: it returns immediately and a
-  background loop observes (world state + reflex notes + memory), asks the
-  fast-tier LLM for one next action under a strict JSON contract, validates it
-  defensively (fences/prose/None/truncated JSON/unknown actions all survive),
-  executes it via the leaf, and terminates honestly (done / blocked / aborted,
-  with guards against spinning forever on LLM calls).
-- Reflex ticks continuously on its own thread (rate in
-  `mc_agent/config.py:REFLEX_TICK_HZ`), computes HP drop by diffing successive
-  ticks, preempts in-flight primitives via `abort`, and hands the Director a
-  plain observation note. It is never stoppable — `stop` only interrupts the
-  Director. Three firings of the same trigger in one episode auto-abort it
-  into the failure index.
-- The hard-block gate is enforced both at `set_goal` (against an optional
-  `approach_hint`, now exposed in the tool schema) and inside the loop against
-  the approach the planner actually declares.
-- `get_status` reports real hp/hunger/position (degrading to `"unknown"` when
-  the leaf is unreachable) and the last reflex event; `query_memory` does
-  keyword search over episodes **and** facts.
-
-**The full pipeline has not yet been proven against live infrastructure**
-(real Paper server + real OmniRoute model): the integration and smoke tiers
-below are the required next validation step.
-[Known gaps](#known-gaps) below is the precise, current list.
+- The tool surface, reflex layer, failure index, and DB migration are
+  implemented and unit-tested against fakes (including tests that drive the
+  real registered MCP handlers end to end in-process).
+- The leaf transport (concurrent JSON-RPC over stdio, abort preemption,
+  respawn backoff) is unchanged from the previous iteration and keeps its
+  full test suite.
+- **The new tool surface has not yet been driven by a live Hermes** — wiring
+  it into Hermes (config block below) is the next step, and
+  `scripts/run_tool_surface_check.py` (unrun as of this writing) is the
+  live-infrastructure checkout to do first.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `mc-agent/` | Python: Director, Reflex, Memory (SQLite), MCP server, entrypoint |
+| `mc-agent/` | Python: MCP tool surface, Reflex safety layer, failure index (SQLite), entrypoint |
 | `mc-leaf/` | Node: thin Mineflayer executor exposing dumb primitives over stdio JSON-RPC |
 | `server/` | Paper 1.21.4 local dev server + setup script |
 | `scripts/` | Throwaway spikes (e.g. the pathfinder-vs-1.21.4 validation spike) |
 
-Everything requiring judgment is Python; the Node leaf holds no state beyond the
-live game connection and makes no decisions.
+The Node leaf holds no state beyond the live game connection and makes no
+decisions; everything judgment-shaped that remains on this side of the wall
+(reflex triggers, failure signatures) is Python.
+
+## The tools
+
+**Actuators** — thin pass-throughs; each returns the leaf's honest result
+verbatim (`arrived` can be false, `aborted` can be true, `crafted` is the real
+inventory delta):
+
+| Tool | Parameters |
+|---|---|
+| `move_to` | `x, y, z` (+ optional `approach`) |
+| `mine` | `x, y, z` (+ optional `approach`) |
+| `place` | `x, y, z, item` (+ optional `approach`) |
+| `craft` | `item, count` (+ optional `approach`) |
+| `eat` | (+ optional `approach`) |
+
+**Perception:**
+
+| Tool | Returns |
+|---|---|
+| `get_world_state` | the leaf's full payload, verbatim: position, health, food, air, physics, inventory, `nearby_entities`, `nearby_hostiles`, `notable_blocks` (counts within ~16 blocks) |
+| `find_blocks` | `{blocks: [{name, position, distance}], unknown_names}` for `names` (string or list), optional `radius` (default 32, clamped 64) and `count` (default 16) |
+
+**Safety/state:**
+
+| Tool | Returns |
+|---|---|
+| `get_status` | slim: `hp`, `hunger`, `position` (each `"unknown"` on a dead leaf) and `reflex_events` — what the safety layer did while Hermes wasn't looking. No goal/episode state: there are no goals here. |
+
+**Failure index:**
+
+| Tool | What it does |
+|---|---|
+| `record_failure(goal, approach, cause, evidence?)` | record one failed attempt; 3 records for the same pair = hard block |
+| `explain_failure(goal, approach?)` | why it's discouraged, causes, times seen, hard-blocked or not |
+| `is_blocked(goal, approach)` | the yes/no check |
+
+Goals and approaches are free text; they are normalized to stable slugs via
+one small LLM call (through the local OmniRoute gateway, cached persistently),
+so "Mine at spawn Y11" and "mine at spawn y11" hit the same failure rows.
+
+All tools return a readable structured error (never a raw exception) for
+unknown tools, bad arguments, a dead leaf, or a dead gateway — Hermes always
+gets something it can relay as a sentence.
+
+### The structural hard block — and its honest limitation
+
+Every actuator takes an optional `approach` label. When a call is labeled
+with an approach that has 3+ recorded failures, the actuator **refuses to
+execute** and returns `{executed: false, blocked: true, prior_failures:
+[...]}` naming what happened before. The block is enforced in the tool, not
+in the caller's judgment — `is_blocked` is advisory convenience, the refusal
+is not.
+
+**The guarantee is label-dependent.** An agent that never labels its
+approach cannot be blocked; an unlabeled `move_to` is just a move. The tool
+descriptions say this to the calling agent explicitly. We do not pretend the
+index can stop an agent that won't tell it what it's doing — that honesty is
+the trade for not putting a second planner in front of every action. Labeled
+calls fail *closed*: if the normalization gateway is down, a labeled call is
+refused with an error rather than silently executed unchecked.
 
 ## Prerequisites
 
@@ -76,7 +130,8 @@ The setup script writes `server.properties` with `online-mode=false`,
 teleport the bot. It also disables the spark profiler, which otherwise crashes
 the JVM 30-90s after startup.
 
-**2. OmniRoute gateway** (local LLM router, free-tier rotation):
+**2. OmniRoute gateway** (local LLM router; used only for failure-signature
+normalization):
 
 ```bash
 omniroute serve            # then verify:
@@ -93,8 +148,8 @@ cd mc-leaf && npm install
 ```
 
 `mineflayer-pathfinder` is pinned to a specific git commit, not an npm
-release — the published npm
-build is years stale and does not work against 1.21.4.
+release — the published npm build is years stale and does not work against
+1.21.4.
 
 **4. Python deps** (once). The project uses `uv`:
 
@@ -105,7 +160,7 @@ cd mc-agent && uv sync
 Requires Python 3.12+ and `mcp>=2.0.0` (the 2.x `Server.add_request_handler`
 API; the 1.x decorator API is incompatible).
 
-## Running the MCP server (this is how Hermes connects)
+## Running the MCP server
 
 ```bash
 cd mc-agent
@@ -113,30 +168,39 @@ uv run python -m mc_agent     # or: uv run mc-agent
 ```
 
 `mc_agent/__main__.py` constructs the real `LeafClient` (spawning `mc-leaf`,
-which logs a bot into the running Paper server), opens and migrates the SQLite
-memory DB at `~/.mc-agent/memory.db`, constructs the `OmniRouteClient`, wires all
-three into a `Director`, and serves the six MCP tools over stdio. It speaks
-JSON-RPC on stdout, so **nothing else may print to stdout** while it runs — logs
-go to stderr.
+which logs a bot into the running Paper server), opens and **migrates** the
+SQLite DB at `~/.mc-agent/memory.db` (the current migration drops the old
+agent-era `episodes`/`facts`/`skills` tables and preserves `failures` and
+`signature_cache` with their contents), starts the ReflexRunner, and serves
+the tools over stdio. It speaks JSON-RPC on stdout, so **nothing else may
+print to stdout** while it runs — logs go to stderr.
 
-Point Hermes at it as a stdio MCP server, e.g.:
+### Registering with Hermes
 
-```json
-{
-  "mcpServers": {
-    "mc-agent": {
-      "command": "uv",
-      "args": ["run", "python", "-m", "mc_agent"],
-      "cwd": "/path/to/mc-agent/mc-agent"
-    }
-  }
-}
+Hermes discovers MCP tools from the `mcp_servers` section of
+`~/.hermes/config.yaml`. Add:
+
+```yaml
+mcp_servers:
+  minecraft:
+    command: uv
+    args:
+      - run
+      - --directory
+      - /home/deepak/code/mc-agent/mc-agent
+      - python
+      - -m
+      - mc_agent
+    # move_to/mine on real terrain can legitimately take up to 60s (the
+    # actuators' own leaf timeout); leave Hermes' default 120s tool timeout.
 ```
 
-The six tools (see spec Section 5) are `set_goal`, `get_status`, `stop`,
-`query_memory`, `list_skills`, `explain_failure`. All of them return a
-structured error string rather than raising, so Hermes always has something it
-can relay as a sentence.
+Hermes spawns the process, discovers the eleven tools automatically, and can
+then be asked in chat to play: it reads the world with
+`get_world_state`/`find_blocks`, acts with the actuators (labeling an
+`approach` when pursuing a goal that has failed before), records dead ends
+with `record_failure`, and checks `get_status` for what the reflex layer did
+in between.
 
 ## Tests
 
@@ -156,14 +220,11 @@ LLM calls.
 cd mc-agent && uv run pytest tests/ -m integration
 ```
 
-This runs the reflex chaos test (spec Section 7, item 3 — the highest-scrutiny
-safety path), which summons a creeper next to the bot, teleports it, fills
-terrain, and toggles game rules via **RCON**, so the server must have
-`enable-rcon=true` / `rcon.port=25575` / `rcon.password=test` (the setup script
-sets these) and the `mcrcon` Python package installed (it's a declared
-dependency, so `uv sync` covers it). It also runs the OmniRoute client test,
-which makes a real LLM call. Expect real wall-clock time, and expect the world
-to be modified.
+This runs the reflex chaos test (the highest-scrutiny safety path), which
+summons a creeper next to the bot, teleports it, fills terrain, and toggles
+game rules via **RCON**, so the server must have RCON enabled (the setup
+script does this) and `mcrcon` installed (`uv sync` covers it). Expect real
+wall-clock time and world modification.
 
 **mc-leaf (Node) tests:**
 
@@ -173,58 +234,54 @@ node --test test/primitives.unit.test.mjs         # no server needed
 node --test test/primitives.integration.test.mjs  # needs the live Paper server
 ```
 
-The integration file drives `move_to` / `mine` / `place` / `craft` / `eat` /
-`get_world_state` against the real protocol; each test spawns its own leaf
-process and waits ~8s for the bot to appear in-world.
+**End-to-end tool-surface check** — drives the real registered MCP handlers
+against live infrastructure (spawn leaf → world state → find blocks → move →
+mine → failure-index round trip → status):
 
-**End-to-end smoke test** — one full goal lifecycle against live everything:
-see [`mc-agent/docs/SMOKE_TEST.md`](mc-agent/docs/SMOKE_TEST.md) for how to run
-`mc-agent/scripts/run_smoke_test.py` and what its pass criteria actually prove.
-Run it before calling any milestone finished. Not in CI: it needs a live LLM
-call and a running world.
+```bash
+cd mc-agent && uv run python scripts/run_tool_surface_check.py
+```
+
+It uses a throwaway database (never `~/.mc-agent/memory.db`) and needs the
+Paper server + OmniRoute running. **As of this writing it has not been run**
+— it replaced the old Director-driven smoke test in the same change that
+deleted the Director, and is correct by inspection only until someone runs it.
 
 ## Known gaps
 
 Honest list of what still isn't done or proven:
 
-- **No live-infrastructure validation of the new loops yet.** Every Director
-  and Reflex behavior is proven against fakes only. The reflex chaos tests
-  (including the new real-preemption test) and the end-to-end smoke test have
-  not been run against a live Paper server + OmniRoute since the loops landed.
-  In particular, `REFLEX_TICK_HZ = 10` is a reasoned default (transport
-  measured at ~21k calls/s against an echo process; mineflayer's real per-call
-  cost is unmeasured), not a measured one.
+- **Nothing here has been driven by a live Hermes yet.** The tool surface is
+  tested through the real MCP handlers in-process, but no external MCP client
+  has spoken to it over stdio since the rewrite. The
+  `run_tool_surface_check.py` script is likewise unrun.
+- **The hard block is label-dependent** (see above). This is a documented
+  design property, not an oversight — but it means the failure index only
+  constrains an agent that cooperates by labeling.
+- **Blocking by approach alone is goal-blind on actuators.** An actuator
+  refusal triggers when the labeled approach is hard-blocked under *any*
+  goal (the actuator has no goal context). `is_blocked(goal, approach)` is
+  the precise pair-wise check.
 - **No line-of-sight on the hostile trigger.** The pinned mineflayer has no
   reliable entity-LoS API, so the spec's "hostile within 4 + LoS" trigger
   fires on distance alone (deviation documented above `Reflex.check()`). It
   can waste a retreat on a mob behind a wall; it cannot miss one in the open.
-- **`priority: "urgent"` preempts; there is no queue.** A normal `set_goal`
-  while a goal is running is refused (`busy`); `urgent` aborts the running
-  goal and starts. Nothing ever queues goals.
-- **Goal ids do not survive restarts.** They are session-scoped handles;
-  `get_status` on an unknown id says so explicitly and points at
-  `query_memory` for the durable episode record.
 - **The falling mitigation is still item-blind.** `place_block_underneath`
   calls `place` with `item: null`, which safely returns `placed: false` when
   nothing suitable is held — the bot detects the fall but usually cannot yet
   catch itself.
-- **No last-safe-position tracking.** Spec §4's "flee toward
-  last-safe-position" is approximated: the flee target is computed as
+- **No last-safe-position tracking.** The flee target is computed as
   directly-away-from-the-threat when a threat position is known, else a
-  vertical retreat (documented above `_ACTIONS` in `mc_agent/reflex.py`,
-  alongside the LoS and 20→10 Hz deviations). The "HP < 6 → eat if
+  vertical retreat (documented in `mc_agent/reflex.py`). The "HP < 6 → eat if
   available, else flee" half of that spec row IS implemented.
-- **`craft()`'s positive path is unverified against a live server.** It now
-  reports the honest inventory delta (never the requested count) and retries
-  recipes against a crafting table within reach, but only the failure paths
-  are covered by unit tests; the live crafting test
-  (`tests/integration/test_reflex_chaos.py::test_craft_reports_the_honest_inventory_delta`)
-  has not yet been run against a real Paper server. Note also that
-  `bot.craft(recipe, count, ...)`'s `count` is recipe *executions*, not output
-  items (1 log → 4 planks per execution) — the honest delta in the result is
-  what the Director should trust.
-
-Also deferred (each needs real design work, not a mechanical fix): skill
-promotion/reuse in the loop (the skills store is read via `list_skills` but
-the Director does not yet promote or replay skills), and `eta_estimate` in
-`get_status`.
+- **`craft()`'s positive path is unverified against a live server.** It
+  reports the honest inventory delta (never the requested count); only the
+  failure paths are covered by unit tests. Note `bot.craft(recipe, count,
+  ...)`'s `count` is recipe *executions*, not output items — trust the delta
+  in the result.
+- **`REFLEX_TICK_HZ = 10` is a reasoned default, not a measured one**
+  (transport measured at ~21k calls/s against an echo process; mineflayer's
+  real per-call cost is unmeasured).
+- **Reflex events are reported, not pushed.** Hermes only learns what the
+  safety layer did when it calls `get_status`; there is no server-initiated
+  notification.

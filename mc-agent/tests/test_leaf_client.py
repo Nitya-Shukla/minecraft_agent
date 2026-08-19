@@ -210,7 +210,7 @@ def test_write_failure_raises_leaf_error_and_does_not_leak_pending(fake_leaf_dir
 def test_slow_call_does_not_block_concurrent_fast_call(fake_leaf_dir):
     """THE transport property Reflex preemption depends on (spec section 4):
     a fast call() from one thread (a reflex tick, an abort) must complete
-    while a multi-second call() from another thread (the Director's move_to)
+    while a multi-second call() from another thread (an actuator's move_to)
     is still outstanding. If call()s were serialized behind a single lock,
     the fast call here would take ~3s instead of milliseconds.
     """

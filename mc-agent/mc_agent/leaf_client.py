@@ -28,7 +28,7 @@ class LeafClient:
     """Client for the mc-leaf stdio JSON-RPC executor.
 
     Concurrency model: call() may be invoked from multiple threads at once
-    (the Director's multi-second move_to and a Reflex tick's abort/state
+    (an actuator tool's multi-second move_to and a Reflex tick's abort/state
     read). A single reader thread demultiplexes response lines by ``id`` into
     per-request slots, so a slow call never delays a fast one -- this is the
     transport property that makes Reflex preemption (spec section 4)

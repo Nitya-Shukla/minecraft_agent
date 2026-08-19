@@ -286,3 +286,208 @@ test('eat returns ate:false when no food is held', async () => {
 
   proc.kill()
 })
+
+// --- block perception: find_blocks + notable_blocks ---
+//
+// These need a LIVE world: real chunk sections, real palette data, real
+// distances. Deterministic world state is arranged over RCON (same server
+// contract as mc-agent's Python integration suite: enable-rcon=true, port
+// 25575, password "test").
+
+import net from 'node:net'
+
+const RCON_HOST = '127.0.0.1'
+const RCON_PORT = 25575
+const RCON_PASSWORD = 'test'
+
+// Minimal RCON client (Source RCON framing: int32 LE length, id, type,
+// NUL-terminated ASCII body, trailing NUL). Enough for setblock/cleanup.
+function rconFrame(id, type, body) {
+  const bodyBuf = Buffer.from(body, 'utf8')
+  const buf = Buffer.alloc(14 + bodyBuf.length)
+  buf.writeInt32LE(10 + bodyBuf.length, 0)
+  buf.writeInt32LE(id, 4)
+  buf.writeInt32LE(type, 8)
+  bodyBuf.copy(buf, 12)
+  return buf
+}
+
+function rconCommands(commands) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: RCON_HOST, port: RCON_PORT })
+    socket.setTimeout(5000, () => { socket.destroy(); reject(new Error('rcon timeout')) })
+    socket.on('error', reject)
+
+    let buffer = Buffer.alloc(0)
+    let nextId = 1
+    let pendingIndex = -1 // -1: waiting for auth response
+    const responses = []
+
+    const sendNext = () => {
+      pendingIndex += 1
+      if (pendingIndex >= commands.length) {
+        socket.end()
+        resolve(responses)
+        return
+      }
+      socket.write(rconFrame(++nextId, 2, commands[pendingIndex]))
+    }
+
+    socket.on('connect', () => socket.write(rconFrame(nextId, 3, RCON_PASSWORD)))
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk])
+      while (buffer.length >= 4) {
+        const size = buffer.readInt32LE(0)
+        if (buffer.length < 4 + size) break
+        const id = buffer.readInt32LE(4)
+        const body = buffer.toString('utf8', 12, 4 + size - 2)
+        buffer = buffer.subarray(4 + size)
+        if (pendingIndex === -1) {
+          if (id === -1) { socket.destroy(); reject(new Error('rcon auth failed')); return }
+          sendNext()
+        } else {
+          responses.push(body)
+          sendNext()
+        }
+      }
+    })
+  })
+}
+
+test('find_blocks locates real placed logs, nearest-first, with true feet distances', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000)) // wait for bot to spawn in-world
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const fx = Math.floor(p.x)
+  const fy = Math.floor(p.y)
+  const fz = Math.floor(p.z)
+
+  // Two oak logs at known offsets: one near, one farther. Placed at feet
+  // level next to the bot, so both are inside loaded chunks and unobstructed.
+  const near = { x: fx + 3, y: fy + 1, z: fz }
+  const far = { x: fx + 9, y: fy + 1, z: fz + 4 }
+  await rconCommands([
+    `setblock ${near.x} ${near.y} ${near.z} minecraft:oak_log`,
+    `setblock ${far.x} ${far.y} ${far.z} minecraft:oak_log`,
+  ])
+  // Let the block-change packets reach the client's world model.
+  await new Promise((r) => setTimeout(r, 1500))
+
+  try {
+    const res = await callLeaf(proc, 2, 'find_blocks', {
+      names: ['oak_log', 'birch_log'],
+      radius: 32,
+      count: 32,
+    })
+    assert.ok(!res.error, `find_blocks errored: ${res.error}`)
+    assert.deepStrictEqual(res.result.unknown_names, [])
+
+    const blocks = res.result.blocks
+    // The world may contain NATURAL logs too, so assert membership and
+    // ordering rather than an exact set.
+    const found = (t) =>
+      blocks.find((b) => b.position.x === t.x && b.position.y === t.y && b.position.z === t.z)
+    const nearHit = found(near)
+    const farHit = found(far)
+    assert.ok(nearHit, `placed near log not found in ${JSON.stringify(blocks)}`)
+    assert.ok(farHit, `placed far log not found in ${JSON.stringify(blocks)}`)
+    assert.strictEqual(nearHit.name, 'oak_log')
+
+    // Distances are measured from the bot's actual feet to the block's
+    // integer corner (the coordinate you would pass back to mine/move_to).
+    const expectNear = Math.hypot(near.x - p.x, near.y - p.y, near.z - p.z)
+    const expectFar = Math.hypot(far.x - p.x, far.y - p.y, far.z - p.z)
+    assert.ok(Math.abs(nearHit.distance - expectNear) < 0.1,
+      `near distance ${nearHit.distance} !~ ${expectNear}`)
+    assert.ok(Math.abs(farHit.distance - expectFar) < 0.1,
+      `far distance ${farHit.distance} !~ ${expectFar}`)
+
+    // Nearest-first over the WHOLE result, natural logs included.
+    for (let i = 1; i < blocks.length; i++) {
+      assert.ok(blocks[i - 1].distance <= blocks[i].distance,
+        `result not sorted nearest-first at index ${i}: ${JSON.stringify(blocks)}`)
+    }
+    assert.ok(nearHit.distance < farHit.distance)
+  } finally {
+    await rconCommands([
+      `setblock ${near.x} ${near.y} ${near.z} minecraft:air`,
+      `setblock ${far.x} ${far.y} ${far.z} minecraft:air`,
+    ])
+    proc.kill()
+  }
+})
+
+test('find_blocks reports unknown names live without erroring, alongside real matches', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const res = await callLeaf(proc, 1, 'find_blocks', {
+    names: ['oak_log', 'zzz_not_a_real_block'],
+    radius: 16,
+  })
+  assert.ok(!res.error, `find_blocks errored: ${res.error}`)
+  assert.deepStrictEqual(res.result.unknown_names, ['zzz_not_a_real_block'])
+  assert.ok(Array.isArray(res.result.blocks))
+
+  proc.kill()
+})
+
+test('get_world_state notable_blocks counts a real placed crafting table within 16 blocks', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const state = await callLeaf(proc, 1, 'get_world_state', {})
+  const p = state.result.position
+  const table = { x: Math.floor(p.x) + 3, y: Math.floor(p.y) + 1, z: Math.floor(p.z) + 2 }
+  await rconCommands([`setblock ${table.x} ${table.y} ${table.z} minecraft:crafting_table`])
+  // Wait past both the block-update packet AND the notable_blocks cache TTL
+  // (500ms) so the next get_world_state performs a fresh scan.
+  await new Promise((r) => setTimeout(r, 1500))
+
+  try {
+    const res = await callLeaf(proc, 2, 'get_world_state', {})
+    const notable = res.result.notable_blocks
+    assert.ok(notable && typeof notable === 'object', 'notable_blocks missing from get_world_state')
+    assert.ok(
+      notable.crafting_table >= 1,
+      `expected crafting_table >= 1 in notable_blocks, got ${JSON.stringify(notable)}`
+    )
+    // Curated list only: ground filler must never appear.
+    assert.strictEqual(notable.stone, undefined)
+    assert.strictEqual(notable.dirt, undefined)
+    assert.strictEqual(notable.grass_block, undefined)
+  } finally {
+    await rconCommands([`setblock ${table.x} ${table.y} ${table.z} minecraft:air`])
+    proc.kill()
+  }
+})
+
+test('notable_blocks keeps get_world_state fast enough for the 10 Hz safety loop', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  // Warm-up call (first scan also warms mineflayer's own caches).
+  await callLeaf(proc, 1, 'get_world_state', {})
+
+  // Simulate the safety loop: 30 polls at 10 Hz. With the 500ms cache TTL,
+  // roughly 1 in 5 of these pays for a fresh scan; every call, hit or miss,
+  // must come back well inside the 100ms poll budget.
+  const durations = []
+  for (let i = 0; i < 30; i++) {
+    const t0 = Date.now()
+    const res = await callLeaf(proc, 100 + i, 'get_world_state', {})
+    durations.push(Date.now() - t0)
+    assert.ok(!res.error)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  durations.sort((a, b) => a - b)
+  const median = durations[Math.floor(durations.length / 2)]
+  const max = durations[durations.length - 1]
+  console.log(`get_world_state with notable_blocks: median ${median}ms, max ${max}ms over 30 calls`)
+  assert.ok(median < 50, `median get_world_state took ${median}ms, too slow for a 10 Hz loop`)
+  assert.ok(max < 100, `worst get_world_state took ${max}ms, would starve a 10 Hz loop`)
+
+  proc.kill()
+})

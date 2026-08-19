@@ -20,11 +20,13 @@ def test_reflex_loop_tunables():
     assert config.REFLEX_STATE_TIMEOUT > 0
 
 
-def test_director_loop_guards():
-    # Termination guards so the plan/act/observe loop cannot spin forever
-    # burning LLM calls.
-    assert config.DIRECTOR_MAX_ITERATIONS >= 10
-    assert config.DIRECTOR_MAX_CONSECUTIVE_FAILURES >= 2
-    assert config.DIRECTOR_MAX_BLOCKED_ATTEMPTS >= 1
-    assert config.DIRECTOR_MAX_REPEATED_ACTIONS >= 3
+def test_leaf_timeouts():
+    # Actions (a real pathfind can take a minute) get a much longer budget
+    # than a near-instant world-state read.
     assert config.LEAF_ACTION_TIMEOUT > config.WORLD_STATE_TIMEOUT
+
+
+def test_no_director_settings_remain():
+    # The plan/act/observe loop is gone (Hermes is the agent); its knobs must
+    # not linger to suggest otherwise.
+    assert not [name for name in dir(config) if name.startswith("DIRECTOR")]

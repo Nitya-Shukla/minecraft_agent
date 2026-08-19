@@ -1,361 +1,444 @@
+"""The fine-grained MCP tool surface.
+
+Hermes is the agent (plan/act/observe, memory, skills all live there); this
+server is tools. Tests drive the actual registered handlers (tools/list and
+tools/call via Server.add_request_handler), the same way a real MCP client
+reaches them — the dispatch, schema, and error-shape guarantees are the
+product, not an implementation detail.
+"""
+
 import asyncio
 import json
 
-from mc_agent.director import Director
-from mc_agent.memory.db import get_connection, run_migrations
-from mc_agent.memory.skills import promote_skill
-from mc_agent.omniroute_client import OmniRouteCallFailed
+import pytest
+
 from mc_agent import mcp_server
+from mc_agent.leaf_client import LeafError
+from mc_agent.memory.db import get_connection, run_migrations
+from mc_agent.memory.failures import HARD_BLOCK_THRESHOLD
+from mc_agent.reflex import ReflexEvent, ReflexEventLog
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolRequestParams, PaginatedRequestParams
 
+EXPECTED_TOOLS = {
+    # actuators
+    "move_to", "mine", "place", "craft", "eat",
+    # perception
+    "get_world_state", "find_blocks",
+    # safety/state
+    "get_status",
+    # failure index
+    "record_failure", "explain_failure", "is_blocked",
+}
 
-class FakeOmniRoute:
-    def chat(self, messages, model="auto"):
-        content = messages[-1]["content"]
-        if content.startswith("Reduce the following"):
-            text = content.rsplit("\n\n", 1)[-1]
-            return text.strip().lower().replace(" ", "_")[:40]
-        # Any planning prompt: finish immediately so background goal threads
-        # terminate deterministically during these tests.
-        return '{"action": "done", "params": {"success": true, "summary": "ok"}}'
+ACTUATORS = ["move_to", "mine", "place", "craft", "eat"]
+
+WORLD_STATE = {
+    "position": {"x": 0.5, "y": 64.0, "z": 0.5},
+    "health": 17,
+    "food": 14,
+    "air": 20,
+    "is_on_ground": True,
+    "velocity_y": 0.0,
+    "distance_to_ground_below": 0.0,
+    "inventory": [{"name": "oak_log", "count": 3}],
+    "nearby_entities": [{"type": "mob", "name": "cow", "distance": 7.2}],
+    "nearby_hostiles": [],
+    "notable_blocks": {"oak_log": 12},
+}
+
+FIND_BLOCKS_RESULT = {
+    "blocks": [
+        {"name": "oak_log", "position": {"x": 3, "y": 65, "z": -2}, "distance": 4.1},
+    ],
+    "unknown_names": ["not_a_block"],
+}
 
 
 class FakeLeaf:
+    """Records calls; returns canned per-method results or raises a scripted error."""
+
+    def __init__(self):
+        self.calls = []
+        self.raise_error: Exception | None = None
+        self.results = {
+            "get_world_state": WORLD_STATE,
+            "find_blocks": FIND_BLOCKS_RESULT,
+            "move_to": {"arrived": True, "position": {"x": 1, "y": 64, "z": 1}, "aborted": False},
+            "mine": {"mined": True, "block": "oak_log", "aborted": False},
+            "place": {"placed": True},
+            "craft": {"crafted": 4, "item": "oak_planks"},
+            "eat": {"ate": False, "reason": "no food in inventory"},
+        }
+
     def call(self, method, params, timeout=10.0):
-        return {"ok": True}
+        self.calls.append((method, params, timeout))
+        if self.raise_error is not None:
+            raise self.raise_error
+        return self.results[method]
+
+    def method_calls(self, name):
+        return [(m, p) for (m, p, _t) in self.calls if m == name]
 
 
-def _director(tmp_path):
+class FakeOmniRoute:
+    """Deterministic slugifier standing in for the normalization LLM."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, model="auto"):
+        self.calls += 1
+        text = messages[-1]["content"].rsplit("\n\n", 1)[-1]
+        return text.strip().lower().replace(" ", "_")[:60]
+
+
+def _deps(tmp_path, leaf=None, reflex_log=None):
     conn = get_connection(tmp_path / "test.db")
     run_migrations(conn)
-    return Director(leaf_client=FakeLeaf(), conn=conn, omniroute=FakeOmniRoute())
-
-
-def test_set_goal_tool_matches_director(tmp_path):
-    director = _director(tmp_path)
-    result = mcp_server.set_goal(director, goal="get wood")
-    assert result["accepted"] is True
-    assert "goal_id" in result
-
-
-def test_get_status_tool(tmp_path):
-    director = _director(tmp_path)
-    result = mcp_server.get_status(director)
-    assert result["state"] == "idle"
-
-
-def test_stop_tool(tmp_path):
-    director = _director(tmp_path)
-    goal = mcp_server.set_goal(director, goal="get wood")
-    result = mcp_server.stop(director, goal_id=goal["goal_id"])
-    assert result["stopped"] is True
-
-
-def test_list_skills_tool_returns_promoted_skills(tmp_path):
-    director = _director(tmp_path)
-    promote_skill(director._conn, name="mine_iron", preconditions={}, code="x")
-    result = mcp_server.list_skills_tool(director)
-    assert any(s["name"] == "mine_iron" for s in result)
-
-
-def test_list_skills_tool_returns_only_the_spec_contract_fields(tmp_path):
-    """Spec Section 5: list_skills() -> [{name, verified_count, preconditions, last_used_at}].
-
-    The raw `skills` row also has `id`, `code`, `preconditions_json` and
-    `avg_ticks`; leaking those means Hermes relays skill source code as chat
-    text and gets `preconditions` as a JSON string instead of an object.
-    """
-    director = _director(tmp_path)
-    promote_skill(
-        director._conn,
-        name="mine_iron",
-        preconditions={"has_pickaxe": True},
-        code="def run(bot): ...",
+    return mcp_server.ToolDeps(
+        leaf=leaf or FakeLeaf(),
+        conn=conn,
+        omniroute=FakeOmniRoute(),
+        reflex_log=reflex_log if reflex_log is not None else ReflexEventLog(),
     )
-
-    (skill,) = mcp_server.list_skills_tool(director)
-
-    assert set(skill.keys()) == {"name", "verified_count", "preconditions", "last_used_at"}
-    assert skill["preconditions"] == {"has_pickaxe": True}
-    assert skill["verified_count"] == 1
-    assert isinstance(skill["last_used_at"], float)
-
-
-def test_explain_failure_tool_shape(tmp_path):
-    director = _director(tmp_path)
-    result = mcp_server.explain_failure_tool(director, goal_or_approach="get iron gear")
-    assert set(result.keys()) == {"times_seen", "hard_blocked", "causes"}
 
 
 def _fake_ctx(method: str) -> ServerRequestContext:
-    # Handlers built by `build_server` never touch `ctx`, so a bare stand-in
-    # for the required (non-Optional) dataclass fields is enough here.
     return ServerRequestContext(
-        session=None,
-        lifespan_context={},
-        protocol_version="2026-06-18",
-        method=method,
+        session=None, lifespan_context={}, protocol_version="2026-06-18", method=method,
     )
 
 
-def test_build_server_registers_six_tools(tmp_path):
-    director = _director(tmp_path)
-    server = mcp_server.build_server(director)
-
-    list_entry = server.get_request_handler("tools/list")
-    assert list_entry is not None
-    result = asyncio.run(list_entry.handler(_fake_ctx("tools/list"), PaginatedRequestParams()))
-    names = {tool.name for tool in result.tools}
-    assert names == {
-        "set_goal",
-        "get_status",
-        "stop",
-        "query_memory",
-        "list_skills",
-        "explain_failure",
-    }
-
-
-def test_build_server_dispatches_call_tool_by_name(tmp_path):
-    director = _director(tmp_path)
-    server = mcp_server.build_server(director)
-
-    call_entry = server.get_request_handler("tools/call")
-    assert call_entry is not None
-
-    result = asyncio.run(
-        call_entry.handler(
-            _fake_ctx("tools/call"),
-            CallToolRequestParams(name="set_goal", arguments={"goal": "get wood"}),
-        )
+def _call(deps, name, arguments):
+    server = mcp_server.build_server(deps)
+    entry = server.get_request_handler("tools/call")
+    return asyncio.run(
+        entry.handler(_fake_ctx("tools/call"),
+                      CallToolRequestParams(name=name, arguments=arguments))
     )
-    payload = json.loads(result.content[0].text)
-    assert payload["accepted"] is True
-    assert "goal_id" in payload
 
 
-def _schema_for(tool_name: str) -> dict:
-    (tool,) = [t for t in mcp_server._TOOL_DEFINITIONS if t.name == tool_name]
-    return tool.input_schema
+def _payload(result):
+    assert result.is_error is not True, result.content[0].text
+    return json.loads(result.content[0].text)
 
 
-def test_declared_schemas_cover_every_optional_parameter():
-    """A client that builds calls from `tools/list` can only use what the schema declares.
+# ---------------------------------------------------------------------------
+# The tool list
+# ---------------------------------------------------------------------------
 
-    Dispatch happens via `**arguments`, so an undeclared-but-accepted parameter
-    still *works* if a caller guesses it -- which is exactly why this gap was
-    invisible: `priority`, `override`, `goal_id` and `reason` were accepted by
-    the functions but discoverable nowhere. Assert the declared properties match
-    the real signatures, and that none of the optional ones are marked required.
-    """
-    set_goal_schema = _schema_for("set_goal")
-    assert set(set_goal_schema["properties"]) >= {"goal", "priority", "override"}
-    assert set_goal_schema["properties"]["priority"]["type"] == "string"
-    assert set_goal_schema["properties"]["priority"]["default"] == "normal"
-    assert set_goal_schema["properties"]["override"]["type"] == "boolean"
-    assert set_goal_schema["properties"]["override"]["default"] is False
-    assert set_goal_schema["required"] == ["goal"]
+def test_build_server_registers_exactly_the_new_tool_surface(tmp_path):
+    server = mcp_server.build_server(_deps(tmp_path))
+    entry = server.get_request_handler("tools/list")
+    result = asyncio.run(entry.handler(_fake_ctx("tools/list"), PaginatedRequestParams()))
+    assert {t.name for t in result.tools} == EXPECTED_TOOLS
 
-    get_status_schema = _schema_for("get_status")
-    assert set(get_status_schema["properties"]) >= {"goal_id"}
-    assert get_status_schema["properties"]["goal_id"]["type"] == "string"
-    assert get_status_schema.get("required", []) == []
 
-    stop_schema = _schema_for("stop")
-    assert set(stop_schema["properties"]) >= {"goal_id", "reason"}
-    assert stop_schema["properties"]["goal_id"]["type"] == "string"
-    assert stop_schema["properties"]["reason"]["type"] == "string"
-    assert stop_schema.get("required", []) == []
+def test_every_actuator_declares_the_optional_approach_label(tmp_path):
+    for tool in mcp_server._TOOL_DEFINITIONS:
+        if tool.name in ACTUATORS:
+            props = tool.input_schema["properties"]
+            assert "approach" in props, f"{tool.name} must accept an approach label"
+            assert "approach" not in tool.input_schema.get("required", [])
+            # The guarantee is label-dependent; the description must say so
+            # where a tool-calling agent will actually read it.
+            assert "block" in props["approach"]["description"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Actuators: thin pass-throughs returning the leaf's honest result verbatim
+# ---------------------------------------------------------------------------
+
+def test_move_to_passes_through_the_leaf_result_verbatim(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "move_to", {"x": 1, "y": 64, "z": 1}))
+    assert payload == deps.leaf.results["move_to"]
+    assert deps.leaf.method_calls("move_to") == [("move_to", {"x": 1, "y": 64, "z": 1})]
+
+
+def test_actuators_use_the_long_action_timeout(tmp_path):
+    from mc_agent import config
+    deps = _deps(tmp_path)
+    _call(deps, "move_to", {"x": 1, "y": 64, "z": 1})
+    (_m, _p, timeout) = deps.leaf.calls[0]
+    assert timeout == config.LEAF_ACTION_TIMEOUT
+
+
+def test_mine_and_place_and_craft_and_eat_pass_through(tmp_path):
+    deps = _deps(tmp_path)
+    assert _payload(_call(deps, "mine", {"x": 2, "y": 60, "z": 2})) == deps.leaf.results["mine"]
+    assert _payload(_call(deps, "place", {"x": 2, "y": 60, "z": 2, "item": "dirt"})) == deps.leaf.results["place"]
+    assert _payload(_call(deps, "craft", {"item": "oak_planks", "count": 4})) == deps.leaf.results["craft"]
+    assert _payload(_call(deps, "eat", {})) == deps.leaf.results["eat"]
+    assert deps.leaf.method_calls("place") == [("place", {"x": 2, "y": 60, "z": 2, "item": "dirt"})]
+    assert deps.leaf.method_calls("craft") == [("craft", {"item": "oak_planks", "count": 4})]
+
+
+def test_the_approach_label_is_not_forwarded_to_the_leaf(tmp_path):
+    """`approach` is a failure-index label, not a leaf parameter — leaking it
+    would make the leaf reject the call as unknown params."""
+    deps = _deps(tmp_path)
+    _call(deps, "move_to", {"x": 1, "y": 64, "z": 1, "approach": "walk to the tree"})
+    assert deps.leaf.method_calls("move_to") == [("move_to", {"x": 1, "y": 64, "z": 1})]
+
+
+# ---------------------------------------------------------------------------
+# Perception
+# ---------------------------------------------------------------------------
+
+def test_get_world_state_returns_the_full_leaf_payload_verbatim(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "get_world_state", {}))
+    assert payload == WORLD_STATE  # including notable_blocks, untouched
+
+
+def test_find_blocks_passes_params_through_and_returns_the_pinned_contract(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "find_blocks",
+                             {"names": ["oak_log", "not_a_block"], "radius": 48, "count": 8}))
+    assert payload == FIND_BLOCKS_RESULT  # blocks + unknown_names, unreshaped
+    assert deps.leaf.method_calls("find_blocks") == [
+        ("find_blocks", {"names": ["oak_log", "not_a_block"], "radius": 48, "count": 8})
+    ]
+
+
+def test_find_blocks_omits_absent_optionals_so_leaf_defaults_apply(tmp_path):
+    deps = _deps(tmp_path)
+    _payload(_call(deps, "find_blocks", {"names": "oak_log"}))
+    assert deps.leaf.method_calls("find_blocks") == [("find_blocks", {"names": "oak_log"})]
+
+
+# ---------------------------------------------------------------------------
+# get_status: slim — hp, hunger, position, recent reflex events. No goals.
+# ---------------------------------------------------------------------------
+
+def test_get_status_reports_hp_hunger_position_and_reflex_events(tmp_path):
+    log = ReflexEventLog()
+    log.observe_reflex(ReflexEvent(
+        trigger="drowning", action_taken="surface",
+        position={"x": 0, "y": 64, "z": 0},
+        action_result={"arrived": True},
+    ))
+    deps = _deps(tmp_path, reflex_log=log)
+
+    payload = _payload(_call(deps, "get_status", {}))
+
+    assert payload["hp"] == 17
+    assert payload["hunger"] == 14
+    assert payload["position"] == {"x": 0.5, "y": 64.0, "z": 0.5}
+    assert len(payload["reflex_events"]) == 1
+    assert payload["reflex_events"][0]["trigger"] == "drowning"
+    # No goal/episode state exists any more — there are no goals here.
+    assert "state" not in payload and "current_step" not in payload
+
+
+def test_get_status_degrades_to_unknown_on_a_dead_leaf(tmp_path):
+    leaf = FakeLeaf()
+    leaf.raise_error = LeafError("leaf down, retrying in 4.0s")
+    deps = _deps(tmp_path, leaf=leaf)
+
+    payload = _payload(_call(deps, "get_status", {}))
+
+    assert payload["hp"] == "unknown"
+    assert payload["hunger"] == "unknown"
+    assert payload["position"] == "unknown"
+    assert payload["reflex_events"] == []
+
+
+# ---------------------------------------------------------------------------
+# Failure index tools
+# ---------------------------------------------------------------------------
+
+def test_record_failure_writes_a_row_and_reports_the_count(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "record_failure", {
+        "goal": "get wood",
+        "approach": "mine east block for wood",
+        "cause": "mine reported success but no log entered inventory",
+        "evidence": {"inventory_delta": 0},
+    }))
+    assert payload["recorded"] is True
+    assert payload["times_seen"] == 1
+    assert payload["hard_blocked"] is False
+    row = deps.conn.execute("SELECT * FROM failures").fetchone()
+    assert row["goal_signature"] == "get_wood"
+    assert row["approach_signature"] == "mine_east_block_for_wood"
+
+
+def test_record_failure_evidence_is_optional(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "record_failure", {
+        "goal": "get wood", "approach": "punch bedrock", "cause": "impossible",
+    }))
+    assert payload["recorded"] is True
+
+
+def test_explain_failure_reports_why_and_how_many_times(tmp_path):
+    deps = _deps(tmp_path)
+    for _ in range(2):
+        _call(deps, "record_failure", {
+            "goal": "get iron gear", "approach": "mine at spawn y11",
+            "cause": "died to lava",
+        })
+    payload = _payload(_call(deps, "explain_failure", {
+        "goal": "get iron gear", "approach": "mine at spawn y11",
+    }))
+    assert payload["times_seen"] == 2
+    assert payload["hard_blocked"] is False
+    assert "died to lava" in payload["causes"]
+
+
+def test_is_blocked_flips_at_the_threshold(tmp_path):
+    deps = _deps(tmp_path)
+    args = {"goal": "get iron gear", "approach": "mine at spawn y11"}
+    for i in range(HARD_BLOCK_THRESHOLD):
+        assert _payload(_call(deps, "is_blocked", args))["blocked"] is (False if i < HARD_BLOCK_THRESHOLD else True)
+        _call(deps, "record_failure", {**args, "cause": "died to lava"})
+    payload = _payload(_call(deps, "is_blocked", args))
+    assert payload["blocked"] is True
+    assert payload["times_seen"] == HARD_BLOCK_THRESHOLD
+
+
+# ---------------------------------------------------------------------------
+# The structural hard block on actuators
+# ---------------------------------------------------------------------------
+
+def _hard_block(deps, goal="get wood", approach="mine east block for wood"):
+    for _ in range(HARD_BLOCK_THRESHOLD):
+        result = _call(deps, "record_failure", {
+            "goal": goal, "approach": approach, "cause": "no log entered inventory",
+        })
+        assert result.is_error is not True
+
+
+ACTUATOR_ARGS = {
+    "move_to": {"x": 1, "y": 64, "z": 1},
+    "mine": {"x": 1, "y": 64, "z": 1},
+    "place": {"x": 1, "y": 64, "z": 1, "item": "dirt"},
+    "craft": {"item": "oak_planks", "count": 4},
+    "eat": {},
+}
+
+
+@pytest.mark.parametrize("tool", ACTUATORS)
+def test_every_actuator_refuses_a_hard_blocked_approach(tmp_path, tool):
+    deps = _deps(tmp_path)
+    _hard_block(deps, approach="mine east block for wood")
+    before = len(deps.leaf.method_calls(tool))
+
+    result = _call(deps, tool, {**ACTUATOR_ARGS[tool], "approach": "mine east block for wood"})
+
+    payload = _payload(result)  # a refusal is a structured answer, not a transport error
+    assert payload["executed"] is False
+    assert payload["blocked"] is True
+    # It names the prior failures so Hermes can relay WHY.
+    assert payload["prior_failures"]
+    assert payload["prior_failures"][0]["cause"] == "no log entered inventory"
+    assert payload["prior_failures"][0]["times_seen"] >= HARD_BLOCK_THRESHOLD
+    # And crucially: the leaf was never called.
+    assert len(deps.leaf.method_calls(tool)) == before
+
+
+def test_a_blocked_approach_under_threshold_still_executes(tmp_path):
+    deps = _deps(tmp_path)
+    _call(deps, "record_failure", {
+        "goal": "get wood", "approach": "mine east block for wood", "cause": "once",
+    })
+    payload = _payload(_call(deps, "move_to",
+                             {"x": 1, "y": 64, "z": 1, "approach": "mine east block for wood"}))
+    assert payload == deps.leaf.results["move_to"]  # advisory only below the threshold
+
+
+def test_an_unlabeled_call_is_never_blocked(tmp_path):
+    """The documented limitation: the guarantee is label-dependent. An agent
+    that never labels its approach cannot be structurally blocked."""
+    deps = _deps(tmp_path)
+    _hard_block(deps)
+    payload = _payload(_call(deps, "move_to", {"x": 1, "y": 64, "z": 1}))
+    assert payload == deps.leaf.results["move_to"]
+
+
+def test_the_block_matches_semantically_equivalent_labels_via_normalization(tmp_path):
+    """Labels go through the same LLM slug normalization as record_failure, so
+    'Mine East Block For Wood' and 'mine east block for wood' are one approach."""
+    deps = _deps(tmp_path)
+    _hard_block(deps, approach="mine east block for wood")
+    result = _call(deps, "move_to",
+                   {"x": 1, "y": 64, "z": 1, "approach": "Mine East Block For Wood"})
+    assert _payload(result)["blocked"] is True
+
+
+def test_a_dead_gateway_fails_a_labeled_call_closed_with_a_readable_error(tmp_path):
+    """If the approach label cannot be normalized (LLM gateway down), the call
+    is refused with a readable error rather than silently skipping the check."""
+    deps = _deps(tmp_path)
+
+    class DeadOmniRoute:
+        def chat(self, messages, model="auto"):
+            from mc_agent.omniroute_client import OmniRouteCallFailed
+            raise OmniRouteCallFailed("OmniRoute chat call failed after retry: connection refused")
+
+    deps.omniroute = DeadOmniRoute()
+    result = _call(deps, "move_to", {"x": 1, "y": 64, "z": 1, "approach": "anything"})
+    assert result.is_error is True
+    assert "connection refused" in result.content[0].text
+    assert deps.leaf.method_calls("move_to") == []
+
+
+# ---------------------------------------------------------------------------
+# Structured errors: Hermes always gets something readable, never an exception
+# ---------------------------------------------------------------------------
+
+def test_unknown_tool_name_returns_structured_error_not_an_exception(tmp_path):
+    result = _call(_deps(tmp_path), "fly_to_the_moon", {})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "fly_to_the_moon" in text
+    assert "move_to" in text  # names the tools that DO exist
+
+
+def test_bad_arguments_return_structured_error_not_a_typeerror(tmp_path):
+    result = _call(_deps(tmp_path), "move_to", {"x": 1, "y": 64, "z": 1, "nonsense": True})
+    assert result.is_error is True
+    assert "invalid arguments" in result.content[0].text
+
+
+def test_a_dead_leaf_becomes_a_structured_error(tmp_path):
+    leaf = FakeLeaf()
+    leaf.raise_error = LeafError("leaf down, retrying in 4.0s (after 3 consecutive failures)")
+    result = _call(_deps(tmp_path, leaf=leaf), "move_to", {"x": 1, "y": 64, "z": 1})
+    assert result.is_error is True
+    assert "leaf down" in result.content[0].text
+
+
+# ---------------------------------------------------------------------------
+# Schema honesty: what tools/list declares is exactly what dispatch accepts
+# ---------------------------------------------------------------------------
+
+SAMPLE_VALUES = {
+    "x": 1, "y": 64, "z": 1,
+    "item": "dirt", "count": 1,
+    "approach": "some fresh approach",
+    "names": ["oak_log"], "radius": 16,
+    "goal": "get wood", "cause": "test", "evidence": {"k": "v"},
+}
 
 
 def test_every_declared_property_is_accepted_by_dispatch(tmp_path):
-    """Cross-check the schemas against reality: everything declared must dispatch.
-
-    Guards the other direction from the test above -- a schema that declares a
-    parameter the function doesn't accept would produce a TypeError for any
-    client that trusted it.
-    """
-    director = _director(tmp_path)
-    server = mcp_server.build_server(director)
-    call_entry = server.get_request_handler("tools/call")
-
-    sample_values = {
-        "goal": "get wood",
-        "approach_hint": "chop the nearest tree",
-        "priority": "urgent",
-        "override": True,
-        "goal_id": "no-such-goal",
-        "reason": "user asked",
-        "question": "wood",
-        "goal_or_approach": "get iron gear",
-    }
-
+    deps = _deps(tmp_path)
     for tool in mcp_server._TOOL_DEFINITIONS:
         arguments = {
-            name: sample_values[name] for name in tool.input_schema.get("properties", {})
+            name: SAMPLE_VALUES[name] for name in tool.input_schema.get("properties", {})
         }
-        result = asyncio.run(
-            call_entry.handler(
-                _fake_ctx("tools/call"),
-                CallToolRequestParams(name=tool.name, arguments=arguments),
-            )
-        )
-        assert result.is_error is False, (
+        result = _call(deps, tool.name, arguments)
+        assert result.is_error is not True, (
             f"{tool.name} rejected its own declared arguments {arguments}: "
             f"{result.content[0].text}"
         )
 
 
-def test_unknown_tool_name_returns_structured_error_not_an_exception(tmp_path):
-    """Spec Section 5: tools return structured reason strings on error, never raise."""
-    director = _director(tmp_path)
-    server = mcp_server.build_server(director)
-    call_entry = server.get_request_handler("tools/call")
-
-    result = asyncio.run(
-        call_entry.handler(
-            _fake_ctx("tools/call"),
-            CallToolRequestParams(name="fly_to_the_moon", arguments={}),
-        )
-    )
-
-    assert result.is_error is True
-    text = result.content[0].text
-    assert "fly_to_the_moon" in text
-    # Relayable as a sentence: it names the tools that DO exist rather than
-    # dumping a traceback.
-    assert "set_goal" in text
-
-
-def test_bad_arguments_return_structured_error_not_a_typeerror(tmp_path):
-    director = _director(tmp_path)
-    server = mcp_server.build_server(director)
-    call_entry = server.get_request_handler("tools/call")
-
-    result = asyncio.run(
-        call_entry.handler(
-            _fake_ctx("tools/call"),
-            CallToolRequestParams(name="set_goal", arguments={"goal": "x", "nonsense": 1}),
-        )
-    )
-
-    assert result.is_error is True
-    assert "invalid arguments" in result.content[0].text
-
-
-def test_downstream_exception_becomes_structured_error(tmp_path):
-    """A dead OmniRoute gateway must not propagate as a raw stack trace.
-
-    `_normalize_goal` calls OmniRoute on every set_goal, so an
-    OmniRouteCallFailed from a down gateway is the realistic version of this.
-    """
-    conn = get_connection(tmp_path / "test.db")
-    run_migrations(conn)
-
-    class DeadOmniRoute:
-        def chat(self, messages, model="auto"):
-            raise OmniRouteCallFailed("OmniRoute chat call failed after retry: connection refused")
-
-    director = Director(leaf_client=FakeLeaf(), conn=conn, omniroute=DeadOmniRoute())
-    server = mcp_server.build_server(director)
-    call_entry = server.get_request_handler("tools/call")
-
-    result = asyncio.run(
-        call_entry.handler(
-            _fake_ctx("tools/call"),
-            CallToolRequestParams(name="set_goal", arguments={"goal": "get wood"}),
-        )
-    )
-
-    assert result.is_error is True
-    text = result.content[0].text
-    assert "set_goal" in text
-    assert "connection refused" in text
-
-
-# ---------------------------------------------------------------------------
-# approach_hint: the hard-block gate must be reachable through the MCP surface
-# ---------------------------------------------------------------------------
-
-def test_set_goal_schema_exposes_approach_hint():
-    """A client building calls from tools/list can only pass what the schema
-    declares; without this, the hard-block gate depended on a parameter no
-    caller could discover."""
-    schema = _schema_for("set_goal")
-    assert "approach_hint" in schema["properties"]
-    assert schema["properties"]["approach_hint"]["type"] == "string"
-    assert "approach_hint" not in schema.get("required", [])
-
-
-def test_hard_blocked_approach_is_refused_through_the_mcp_entry_point(tmp_path):
-    from mc_agent.memory.failures import record_failure, HARD_BLOCK_THRESHOLD
-
-    director = _director(tmp_path)
-    goal_sig = director._normalize_goal("get iron gear")
-    for _ in range(HARD_BLOCK_THRESHOLD):
-        record_failure(director._conn, goal_sig, "mine_at_spawn_y11",
-                       cause="died to lava", evidence={})
-
-    server = mcp_server.build_server(director)
-    call_entry = server.get_request_handler("tools/call")
-    result = asyncio.run(
-        call_entry.handler(
-            _fake_ctx("tools/call"),
-            CallToolRequestParams(name="set_goal", arguments={
-                "goal": "get iron gear",
-                "approach_hint": "mine at spawn y11",
-            }),
-        )
-    )
-
-    assert result.is_error is False  # a refusal is a structured answer, not an error
-    payload = json.loads(result.content[0].text)
-    assert payload["accepted"] is False
-    assert "blocked" in payload["reason"].lower()
-
-
-# ---------------------------------------------------------------------------
-# query_memory: real search over episodes AND facts
-# ---------------------------------------------------------------------------
-
-def test_query_memory_finds_episodes_by_keyword_not_whole_question(tmp_path):
-    from mc_agent.memory.episodes import create_episode
-
-    director = _director(tmp_path)
-    create_episode(director._conn, goal="get iron gear from the mountain", plan_json="[]")
-
-    # The old LIKE %<entire question>% match would find nothing for this
-    # phrasing; keyword search must.
-    result = mcp_server.query_memory(director, question="what happened with iron?")
-    assert any("iron" in e["goal"] for e in result["episodes"])
-
-
-def test_query_memory_returns_real_facts_not_hardcoded_empty(tmp_path):
-    from mc_agent.memory.facts import upsert_fact
-
-    director = _director(tmp_path)
-    upsert_fact(director._conn, kind="resource_location", key="iron_ore@5,12,5",
-                value={"block": "iron_ore"})
-
-    result = mcp_server.query_memory(director, question="where did we see iron ore?")
-    assert result["facts"], "facts must come from the real store"
-    assert "iron_ore" in result["facts"][0]["key"]
-
-
-def test_query_memory_with_no_matches_returns_empty_lists(tmp_path):
-    director = _director(tmp_path)
-    result = mcp_server.query_memory(director, question="zzz unmatched nonsense")
-    assert result == {"facts": [], "episodes": []}
-
-
-def test_stop_schema_describes_the_actual_default_behavior():
-    """Review issue 8 (docs): director.stop(None) stops the ACTIVE goal; the
-    schema used to say "omit to stop nothing", which would teach Hermes the
-    opposite of what the tool does."""
-    from mc_agent.mcp_server import _TOOL_DEFINITIONS
-
-    stop_tool = next(t for t in _TOOL_DEFINITIONS if t.name == "stop")
-    description = stop_tool.input_schema["properties"]["goal_id"]["description"]
-    assert "active" in description.lower()
-    assert "stop nothing" not in description.lower()
+def test_required_lists_only_declare_declared_properties():
+    for tool in mcp_server._TOOL_DEFINITIONS:
+        props = set(tool.input_schema.get("properties", {}))
+        assert set(tool.input_schema.get("required", [])) <= props, tool.name

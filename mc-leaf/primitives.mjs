@@ -42,6 +42,12 @@ export function get_world_state(bot) {
     velocity_y: bot.entity.velocity ? bot.entity.velocity.y : 0,
     distance_to_ground_below: distanceToGroundBelow(bot, pos),
     inventory: bot.inventory.items().map((i) => ({ name: i.name, count: i.count })),
+    // Ambient block awareness: counts of curated notable blocks (logs, ores,
+    // liquids, utility blocks -- see NOTABLE_BLOCK_NAMES below) within
+    // NOTABLE_RADIUS. Cached per bot for up to NOTABLE_CACHE_TTL_MS so the
+    // 10 Hz safety-loop polling stays cheap; {} on any scan failure. For a
+    // targeted search with positions, use the find_blocks primitive.
+    notable_blocks: notableBlocks(bot),
     // An entity can transiently exist in bot.entities without a `position`
     // (spawn packets are processed before the position packet that follows
     // them, and entities being removed can be observed mid-teardown). Calling
@@ -248,4 +254,169 @@ export async function eat(bot, _params) {
   } catch {
     return { ate: false, item: null }
   }
+}
+
+// --- block perception ---
+// A live run proved the agent was blind to blocks: get_world_state carried no
+// block information at all, so the model guessed a coordinate to mine and the
+// leaf honestly reported {"mined": false, "block": "air"} while the bot stood
+// next to trees it could not perceive. Spec section 1: the agent reads the
+// world as structured data -- "blocks, entities, inventory". These two pieces
+// close the gap: find_blocks (targeted search) and notable_blocks in
+// get_world_state (ambient awareness).
+
+// find_blocks limits. The scan runs on the same event loop as everything
+// else, concurrently with a 10 Hz safety loop that must not be starved --
+// clamp rather than trust the caller.
+const FIND_DEFAULT_RADIUS = 32
+const FIND_MAX_RADIUS = 64
+const FIND_DEFAULT_COUNT = 16
+const FIND_MAX_COUNT = 256
+
+// Clamp a caller-supplied number, falling back to `def` for anything that is
+// not a finite number (never an error -- the caller learns from the result).
+function clampNumber(value, def, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return def
+  return Math.min(max, Math.max(min, value))
+}
+
+// Resolve block names against the bot's registry. Returns the resolved
+// name->id map plus the names the registry does not know, in input order.
+// Unknown names must never throw: the model invents plausible-but-wrong
+// names, and it can only correct itself if the result says which were wrong.
+function resolveBlockNames(bot, names) {
+  const ids = new Set()
+  const unknown = []
+  const blocksByName = (bot.registry && bot.registry.blocksByName) || {}
+  for (const name of names) {
+    const def = blocksByName[name]
+    if (def) ids.add(def.id)
+    else if (!unknown.includes(name)) unknown.push(name)
+  }
+  return { ids, unknown }
+}
+
+// Targeted block search. params:
+//   names:  string | string[]  -- block names to look for
+//   radius: number, default 32, clamped to [1, 64]
+//   count:  number, default 16, clamped to [1, 256]
+// result: { blocks: [{name, position:{x,y,z}, distance}], unknown_names: [] }
+// sorted nearest-first; distance (2 decimals) is from the bot's actual feet
+// position to the block's integer corner -- the same coordinate the caller
+// would pass straight back to move_to/mine. No matches is an empty array,
+// never an error.
+export function find_blocks(bot, params = {}) {
+  const raw = params.names
+  const names = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : []
+  const radius = clampNumber(params.radius, FIND_DEFAULT_RADIUS, 1, FIND_MAX_RADIUS)
+  const count = clampNumber(params.count, FIND_DEFAULT_COUNT, 1, FIND_MAX_COUNT)
+
+  const { ids, unknown } = resolveBlockNames(bot, names)
+  if (ids.size === 0) return { blocks: [], unknown_names: unknown }
+
+  const feet = bot.entity.position
+  const positions = bot.findBlocks({
+    // Match on resolved type ids. mineflayer's palette pre-check feeds this
+    // matcher Block.fromStateId() objects, so `type` is always present; a
+    // null block (unloaded) is simply not a match.
+    matching: (b) => b !== null && b !== undefined && ids.has(b.type),
+    maxDistance: radius,
+    count,
+  })
+
+  const blocks = []
+  for (const p of positions) {
+    // Re-read the block for its NAME (findBlocks returns bare positions). A
+    // position that can no longer be read, or whose block changed since the
+    // scan (chunk unload, another actor), is skipped rather than reported
+    // stale or thrown on.
+    const block = bot.blockAt(p)
+    if (!block || !ids.has(block.type)) continue
+    blocks.push({
+      name: block.name,
+      position: { x: p.x, y: p.y, z: p.z },
+      distance: Math.round(feet.distanceTo(p) * 100) / 100,
+    })
+  }
+  // mineflayer sorts by distance from the FLOORED bot position; re-sort by
+  // the true feet distance we actually report so ordering and numbers agree.
+  blocks.sort((a, b) => a.distance - b.distance)
+  return { blocks, unknown_names: unknown }
+}
+
+// Curated block names surfaced ambiently in get_world_state.notable_blocks.
+// Deliberately short: things worth acting on (fuel/wood, ores, hazards,
+// utility blocks), NOT ground filler -- stone/dirt/grass counts are noise
+// that would bloat every 10 Hz state report and every LLM prompt.
+const NOTABLE_BLOCK_NAMES = [
+  // logs, all 1.21.4 overworld woods + nether stems
+  'oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log',
+  'dark_oak_log', 'mangrove_log', 'cherry_log', 'pale_oak_log',
+  'crimson_stem', 'warped_stem',
+  // ores (stone + deepslate variants, nether ores)
+  'coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore',
+  'copper_ore', 'deepslate_copper_ore', 'gold_ore', 'deepslate_gold_ore',
+  'redstone_ore', 'deepslate_redstone_ore', 'lapis_ore', 'deepslate_lapis_ore',
+  'diamond_ore', 'deepslate_diamond_ore', 'emerald_ore', 'deepslate_emerald_ore',
+  'nether_gold_ore', 'nether_quartz_ore', 'ancient_debris',
+  // liquids (resource AND hazard)
+  'water', 'lava',
+  // utility
+  'crafting_table', 'furnace', 'chest',
+]
+
+// Ambient scan limits. Radius matches NEARBY_RADIUS (entities) so the two
+// perception channels describe the same neighborhood; the match cap bounds
+// match-collection work when standing in an ocean (water matches everywhere)
+// -- counts therefore saturate at NOTABLE_MAX_MATCHES total. Measured on a
+// live Paper 1.21.4 world: a fresh radius-16 scan costs ~25-50ms regardless
+// of how much it finds (chunk-SECTION iteration dominates; radius 16 spans
+// the same sections as radius 12, and only radius <= 8 gets cheap at ~10ms),
+// which is why the result is cached below instead of shrinking the radius.
+const NOTABLE_RADIUS = 16
+const NOTABLE_MAX_MATCHES = 64
+
+// get_world_state is polled at ~10 Hz by the safety loop, and a full section
+// scan per call would starve it. Cache the scan per bot for a bounded, short
+// TTL: notable_blocks may be up to NOTABLE_CACHE_TTL_MS stale, which is fine
+// for ambient awareness (blocks do not move; the Reflex triggers read the
+// UNCACHED fields). Exported so tests pin the staleness bound.
+export const NOTABLE_CACHE_TTL_MS = 500
+const notableCache = new WeakMap() // bot -> { at, counts }
+
+function scanNotableBlocks(bot) {
+  // Missing registry/findBlocks (not spawned yet, minimal test bot) or any
+  // scan failure (unloaded chunks, world teardown) degrades to {} -- this
+  // rides inside get_world_state, the ONLY perception source, which already
+  // tolerates one bad entity without dying; blocks get the same tolerance.
+  try {
+    if (typeof bot.findBlocks !== 'function') return {}
+    const { ids } = resolveBlockNames(bot, NOTABLE_BLOCK_NAMES)
+    if (ids.size === 0) return {}
+    const positions = bot.findBlocks({
+      matching: (b) => b !== null && b !== undefined && ids.has(b.type),
+      maxDistance: NOTABLE_RADIUS,
+      count: NOTABLE_MAX_MATCHES,
+    })
+    const counts = {}
+    for (const p of positions) {
+      const block = bot.blockAt(p)
+      if (!block || !ids.has(block.type)) continue
+      counts[block.name] = (counts[block.name] || 0) + 1
+    }
+    return counts
+  } catch {
+    return {}
+  }
+}
+
+function notableBlocks(bot) {
+  const cached = notableCache.get(bot)
+  const now = Date.now()
+  if (cached && now - cached.at < NOTABLE_CACHE_TTL_MS) return cached.counts
+  const counts = scanNotableBlocks(bot)
+  // Failures ({} results) are cached too: retrying a failing scan at 10 Hz
+  // helps nobody.
+  notableCache.set(bot, { at: now, counts })
+  return counts
 }
