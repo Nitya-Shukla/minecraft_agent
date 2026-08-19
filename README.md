@@ -202,6 +202,54 @@ then be asked in chat to play: it reads the world with
 with `record_failure`, and checks `get_status` for what the reflex layer did
 in between.
 
+## Minecraft chat relay (`mc-leaf/chat_relay.mjs`)
+
+Talking to Hermes **in Minecraft chat** goes through a small standalone relay
+— a second Mineflayer connection that joins as its own player (one account
+cannot hold two connections; the acting bot stays `mc_agent`) and bridges
+chat to newline-delimited JSON on stdio. It is not part of the JSON-RPC
+primitive surface; the Hermes messaging-platform plugin (Python) spawns and
+drives it:
+
+```bash
+cd mc-leaf && node chat_relay.mjs
+# env: MC_HOST (default 127.0.0.1), MC_PORT (25565), MC_USERNAME (hermes)
+```
+
+**stdout — events, one JSON object per line** (nothing else is ever printed
+to stdout; logs go to stderr):
+
+```json
+{"type":"ready","username":"hermes"}
+{"type":"chat","username":"glitchxx0","message":"hermes get me wood","timestamp":1787164341.3}
+{"type":"error","message":"kicked: ..."}
+```
+
+`ready` is emitted exactly once, when the bot has spawned and can chat —
+wait for it before sending. One `chat` per incoming player message
+(`timestamp` is float epoch seconds); the relay's own messages are never
+echoed back, or the agent would talk to itself.
+
+**stdin — commands, one JSON object per line:**
+
+```json
+{"type":"say","message":"on it"}
+```
+
+Minecraft chat rejects messages over 256 chars and embedded newlines, so the
+relay flattens stray markdown (fences, `**bold**`, bullets — the LLM is
+prompted to reply in short plain text, this is the safety net), converts
+newlines to separate chat lines, and word-wraps anything longer than
+`CHAT_MAX_LENGTH` (250, margin under the 256 wire limit). Lines drain
+through a FIFO at one per `CHAT_SEND_INTERVAL_MS` (1000 ms — Paper kicks
+clients that chat faster). Malformed stdin lines are logged to stderr and
+skipped, never fatal.
+
+On disconnect/kick/connection error the relay emits a final
+`{"type":"error"}` event and **exits non-zero** — same lifecycle contract as
+the leaf itself: a dead connection is a dead process, and the parent restarts
+it with its own backoff.
+
 ## Tests
 
 **Unit tier — fast, no live infrastructure, safe to run constantly:**
@@ -231,6 +279,7 @@ wall-clock time and world modification.
 ```bash
 cd mc-leaf
 node --test test/primitives.unit.test.mjs         # no server needed
+node --test test/chat_relay.unit.test.mjs         # no server needed
 node --test test/primitives.integration.test.mjs  # needs the live Paper server
 ```
 
