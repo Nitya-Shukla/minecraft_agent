@@ -252,13 +252,26 @@ test('place returns placed:false when the item is not held', async () => {
   proc.kill()
 })
 
-test('craft returns crafted:false when no recipe is satisfiable', async () => {
+test('craft returns crafted:false with a reason when no recipe is satisfiable', async () => {
   const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
   await new Promise((r) => setTimeout(r, 8000))
 
   const res = await callLeaf(proc, 1, 'craft', { item: 'diamond_pickaxe', count: 1 })
   assert.strictEqual(res.result.crafted, false)
   assert.strictEqual(res.result.count, 0)
+  // Honest craft (review issue 7): a failure must say why, so the Director's
+  // observation carries something the planner can react to.
+  assert.ok(typeof res.result.reason === 'string' && res.result.reason.length > 0)
+
+  proc.kill()
+})
+
+test('craft never echoes the requested count back for an unknown item', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const res = await callLeaf(proc, 1, 'craft', { item: 'not_a_real_item', count: 64 })
+  assert.deepStrictEqual(res.result, { crafted: false, count: 0, reason: 'unknown_item' })
 
   proc.kill()
 })

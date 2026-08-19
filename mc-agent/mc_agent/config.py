@@ -55,3 +55,36 @@ DIRECTOR_MAX_REPEATED_ACTIONS = 4
 # real terrain) get a long budget; a world-state read is near-instant.
 LEAF_ACTION_TIMEOUT = 60.0
 WORLD_STATE_TIMEOUT = 5.0
+
+# ---------------------------------------------------------------------------
+# Leaf process lifecycle (spec section 6: auto-reconnect WITH backoff).
+# ---------------------------------------------------------------------------
+# Respawn backoff when the Node leaf keeps dying (Minecraft server down): the
+# first consecutive failure is retried immediately, then the cooldown doubles
+# from LEAF_BACKOFF_BASE up to LEAF_BACKOFF_MAX. Inside the window, calls fail
+# fast with "leaf down, retrying in Ns" instead of spawning another doomed
+# Node process 10x/second from the unstoppable reflex loop.
+LEAF_BACKOFF_BASE = 1.0
+LEAF_BACKOFF_MAX = 30.0
+# When a call times out but the process is still alive, LeafClient probes it
+# with an `abort` request. Any reply within this window proves the Node event
+# loop is alive (the call was merely late) and the process is left running;
+# silence means genuinely stuck, and the process is torn down.
+LEAF_ABORT_PROBE_TIMEOUT = 3.0
+
+# ---------------------------------------------------------------------------
+# Startup / infra handling (spec section 6: infra issues are not game
+# failures).
+# ---------------------------------------------------------------------------
+# How long a fresh goal waits for the bot to actually be spawned in-world
+# (first successful get_world_state) before giving up. Node start + login +
+# chunk load is typically 5-15s; without this grace, a set_goal issued right
+# after startup burned the whole failure budget on `bot_not_spawned` in
+# ~0.5s and wrote a junk failure row for a goal that never ran.
+DIRECTOR_SPAWN_GRACE = 30.0
+DIRECTOR_SPAWN_POLL = 0.5
+
+# Hard cap on a single OmniRoute HTTP request. Without it, a hung gateway
+# stalls a planning turn for the SDK's default (minutes) x 2 attempts x the
+# failure budget. Generous enough for a slow free-tier completion.
+OMNIROUTE_TIMEOUT = 60.0

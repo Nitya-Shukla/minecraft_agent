@@ -140,6 +140,49 @@ def test_pure_prose_with_no_slug_raises_typed_error():
         normalize_goal(client, "please get some wood")
 
 
+# --- postambles (review issue 6): cheap models append trailing pleasantries
+# as often as leading ones; the previous last-slug-shaped-line rule promoted
+# them to signatures ("hope_that_helps"), and the persistent cache made the
+# garbage self-consistent -- the exact "decorative normalization" state
+# spec section 3 warns about. ---
+
+def test_postamble_prose_is_ignored():
+    client = ScriptedOmniRoute("get_wood\n\nHope that helps!")
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_preamble_and_postamble_together_are_ignored():
+    client = ScriptedOmniRoute(
+        "Sure, the slug is:\nget_wood\nLet me know if you need anything else!"
+    )
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_fenced_slug_with_postamble_is_extracted():
+    client = ScriptedOmniRoute("```\nget_wood\n```\nHope that helps!")
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_single_word_slug_is_extracted():
+    client = ScriptedOmniRoute("wood")
+    assert normalize_goal(client, "get some wood") == "wood"
+
+
+def test_single_word_slug_with_postamble_is_extracted():
+    client = ScriptedOmniRoute("wood\nHope that helps!")
+    assert normalize_goal(client, "get some wood") == "wood"
+
+
+def test_overlong_prose_line_is_rejected_by_the_word_cap():
+    # The prompt demands <= 5 words; a 10-word sentence, even if it happens
+    # to contain no disqualifying punctuation, is prose -- not an answer.
+    client = ScriptedOmniRoute(
+        "here is a nice short slug just for you today"
+    )
+    with pytest.raises(SlugNormalizationError):
+        normalize_goal(client, "please get some wood")
+
+
 class FlakyOmniRoute:
     """Simulates OmniRoute's model='auto' routing the same text to different
     providers on different calls: every call returns a *different* slug."""

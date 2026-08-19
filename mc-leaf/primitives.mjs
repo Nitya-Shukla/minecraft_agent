@@ -171,20 +171,65 @@ export async function place(bot, { x, y, z, item }) {
     return { placed: false }
   }
 }
+// Interaction range within which a crafting table is usable without moving.
+const CRAFTING_TABLE_RANGE = 4
+
 export async function craft(bot, { item, count }) {
+  const wanted = Math.max(1, Math.floor(count || 1))
   const mcData = bot.registry
   const itemDef = mcData.itemsByName[item]
-  if (!itemDef) return { crafted: false, count: 0 }
+  if (!itemDef) return { crafted: false, count: 0, reason: 'unknown_item' }
 
-  const recipes = bot.recipesFor(itemDef.id, null, 1, null)
-  if (!recipes.length) return { crafted: false, count: 0 }
+  const countOf = () =>
+    bot.inventory
+      .items()
+      .filter((i) => i.name === item)
+      .reduce((sum, i) => sum + i.count, 0)
+  const before = countOf()
 
-  try {
-    await bot.craft(recipes[0], count, null)
-    return { crafted: true, count }
-  } catch {
-    return { crafted: false, count: 0 }
+  // recipesFor's 4th arg is the crafting-table block. Passing null restricts
+  // the search to 2x2 in-hand recipes; the old code ALWAYS passed null, which
+  // silently made every table recipe (tools, most of the tech tree)
+  // "uncraftable". Try in-hand first, then retry against a crafting table
+  // within interaction range.
+  let table = null
+  let recipes = bot.recipesFor(itemDef.id, null, 1, null)
+  if ((!recipes || !recipes.length) && typeof bot.findBlock === 'function') {
+    const nearbyTable = bot.findBlock({
+      matching: (b) => b && b.name === 'crafting_table',
+      maxDistance: CRAFTING_TABLE_RANGE,
+    })
+    if (nearbyTable) {
+      recipes = bot.recipesFor(itemDef.id, null, 1, nearbyTable)
+      table = nearbyTable
+    }
   }
+  if (!recipes || !recipes.length) {
+    // Either the ingredients are missing, or the recipe needs a crafting
+    // table and none is within reach -- recipesFor cannot tell us which.
+    return { crafted: false, count: 0, reason: 'no_satisfiable_recipe_or_no_crafting_table_in_reach' }
+  }
+
+  let error = null
+  try {
+    // NOTE: bot.craft's `count` is recipe EXECUTIONS, not output items (one
+    // execution of the plank recipe yields 4 planks). The honest delta below
+    // is the truth regardless of that mismatch.
+    await bot.craft(recipes[0], wanted, table)
+  } catch (err) {
+    error = err.message
+  }
+
+  // Same class of dishonesty move_to and mine had (see the comments there):
+  // bot.craft() resolving proves nothing about what the SERVER accepted into
+  // the inventory, and echoing the REQUESTED count back was a plain lie.
+  // Report the measured inventory delta -- exactly what actually appeared,
+  // whether that is everything, a partial batch before an error, or nothing.
+  const delta = countOf() - before
+  const result = { crafted: delta > 0, count: delta }
+  if (error) result.reason = error
+  else if (delta <= 0) result.reason = 'inventory_unchanged_after_craft'
+  return result
 }
 
 const FOOD_NAMES = new Set([

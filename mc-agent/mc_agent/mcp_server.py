@@ -113,7 +113,7 @@ _TOOL_DEFINITIONS = [
     Tool(name="stop", description="Stop the current goal", inputSchema={
         "type": "object",
         "properties": {
-            "goal_id": {"type": "string", "description": "Goal to stop; omit to stop nothing."},
+            "goal_id": {"type": "string", "description": "Goal to stop; omit to stop the currently active goal."},
             "reason": {"type": "string", "description": "Human-readable reason, recorded on the episode."},
         }}),
     Tool(name="query_memory", description="Search past episodes and facts", inputSchema={

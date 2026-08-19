@@ -40,6 +40,12 @@ class ReflexEvent:
     # Without this, a mitigation that silently did nothing is indistinguishable
     # from one that worked, and move_to's honesty fix reaches no consumer.
     action_result: dict | None = None
+    # False when this firing landed inside the retrigger cooldown: the danger
+    # was still mitigated (abort + leaf action ran), but it was NOT handed to
+    # the Director as a note -- one continuous danger counts once toward the
+    # "3 firings of the same trigger -> abort the episode" rule, while the
+    # mitigation itself runs on every tick the condition holds.
+    counted: bool = True
 
 
 # Conditions and actions for each trigger, keyed by name. TRIGGER_PRIORITY (above)
@@ -61,6 +67,19 @@ _CONDITIONS = {
     "hunger": lambda ws: ws.get("food", MAX_FOOD) < 6,
 }
 
+# "low_hp_combat" covers two spec rows: "HP drop >4 in one tick -> flee" and
+# "HP < 6 -> eat if available, else flee". The table below holds the flee
+# response for the sudden-drop case; check() swaps in "eat_or_flee" when the
+# trigger fired on low absolute HP alone (no big drop this tick), and act()
+# resolves that to a real eat -- falling back to the flee -- at mitigation time.
+#
+# DELIBERATE DEVIATION from spec section 4 (documented like the LoS and 20->10
+# Hz ones): "flee toward last-safe-position" has no last-safe-position tracker
+# yet. The flee target is computed instead as directly-away-from-the-threat
+# when a threat position is known, else a vertical retreat (_flee_target
+# below). That always moves the bot OUT of the immediate danger, which is the
+# load-bearing half; remembering a known-good position to run TO is a later
+# refinement.
 _ACTIONS = {
     "drowning": "surface",
     "falling": "place_block_underneath",
@@ -104,7 +123,14 @@ class Reflex:
 
         for trigger in TRIGGER_PRIORITY:
             if _CONDITIONS[trigger](world_state):
-                return ReflexEvent(trigger, _ACTIONS[trigger], pos, threat_position)
+                action = _ACTIONS[trigger]
+                if trigger == "low_hp_combat" and world_state.get("hp_drop_this_tick", 0) <= 4:
+                    # Fired on low absolute HP alone (spec: "HP < 6 -> eat if
+                    # available, else flee"), not on a sudden drop. Under
+                    # active attack (drop >4) stopping to chew is wrong, so
+                    # eat-first applies only to this quiet case.
+                    action = "eat_or_flee"
+                return ReflexEvent(trigger, action, pos, threat_position)
 
         return None
 
@@ -120,6 +146,21 @@ class Reflex:
         preemption call between detection and mitigation."""
         pos = event.position
         flee_target = self._flee_target(pos, event.threat_position)
+
+        if event.action_taken == "eat_or_flee":
+            # Spec section 4: "HP < 6 -> eat if available, else flee". Try the
+            # eat first; the leaf's honest {"ate": bool} return decides. Any
+            # failure (no food, leaf error) degrades to the flee, never to
+            # doing nothing.
+            try:
+                result = self._leaf.call("eat", {})
+            except Exception:
+                result = None
+            if isinstance(result, dict) and result.get("ate"):
+                event.action_taken = "eat"
+                event.action_result = result
+                return event
+            event.action_taken = "flee_to_last_safe_position"
         # place_block_underneath calls the `place` primitive without an explicit
         # item — place() (Task 5) already handles "not holding the target item"
         # by returning placed:false rather than raising, so this degrades safely
@@ -255,12 +296,14 @@ class ReflexRunner:
     _shutdown_for_tests() exists solely so the test suite doesn't leak
     spinning threads; production code must never call it.
 
-    Retrigger cooldown: after a mitigation, the same trigger is suppressed
-    for `retrigger_cooldown` seconds so one continuous danger counts as one
-    firing. Without it, "3 firings of the same trigger -> episode aborted"
-    (Director.note_reflex_event) would trip within 3 ticks of any danger the
-    mitigation takes longer than that to clear. A *different* trigger firing
-    is never suppressed.
+    Retrigger cooldown: after a firing, the same trigger is not COUNTED (no
+    Director note) for `retrigger_cooldown` seconds so one continuous danger
+    counts as one firing. Without it, "3 firings of the same trigger ->
+    episode aborted" (Director.note_reflex_event) would trip within 3 ticks
+    of any danger the mitigation takes longer than that to clear. The
+    mitigation itself is NEVER suppressed: abort + the mitigating primitive
+    run on every tick the condition holds. A *different* trigger firing is
+    never suppressed in any way.
     """
 
     def __init__(self, leaf_client, director=None, reflex: Reflex | None = None,
@@ -324,11 +367,19 @@ class ReflexRunner:
         if event is None:
             return None
 
+        # The cooldown gates ONLY the count and the Director note, never the
+        # mitigation (review issue 1, safety-critical): a danger that persists
+        # or recurs inside the window -- e.g. the Director walking back toward
+        # the creeper 3s after the first flee -- must still be aborted and
+        # mitigated on every tick the condition holds. Returning early here
+        # used to leave the safety layer deliberately silent while a 1.5s
+        # creeper fuse burned down.
         now = time.monotonic()
         last = self._last_fired.get(event.trigger)
-        if last is not None and self._cooldown > 0 and (now - last) < self._cooldown:
-            return None
-        self._last_fired[event.trigger] = now
+        event.counted = not (last is not None and self._cooldown > 0
+                             and (now - last) < self._cooldown)
+        if event.counted:
+            self._last_fired[event.trigger] = now
 
         # Preempt FIRST: the abort makes the Director's in-flight primitive
         # resolve promptly (aborted:true) so the mitigation isn't fighting a
@@ -340,7 +391,7 @@ class ReflexRunner:
 
         self._reflex.act(event)
 
-        if self._director is not None:
+        if event.counted and self._director is not None:
             try:
                 self._director.observe_reflex(event)
             except Exception:  # noqa: BLE001 -- bookkeeping must not stop mitigation

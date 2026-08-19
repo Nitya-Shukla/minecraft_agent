@@ -223,3 +223,35 @@ def test_reprompt_messages_include_the_bad_output_and_are_stricter():
 def test_action_dataclass_repr_is_compact():
     action = Action(name="eat", params={}, approach=None)
     assert "eat" in repr(action)
+
+
+# ---------------------------------------------------------------------------
+# Non-finite numbers (review issue 3): Python's json happily parses NaN and
+# Infinity, and the numeric-string coercion turns "1e999" into inf. Node's
+# JSON.parse REJECTS literal NaN/Infinity, so any of these reaching the wire
+# wedged the call for its full 60s timeout and then killed the leaf. They
+# must be rejected here, at parse time, like any other garbage param.
+# ---------------------------------------------------------------------------
+
+def test_nan_coordinate_is_rejected():
+    with pytest.raises(ActionParseError, match="finite"):
+        parse_action('{"action": "move_to", "params": {"x": NaN, "y": 64, "z": 10}}')
+
+
+def test_infinity_coordinate_is_rejected():
+    with pytest.raises(ActionParseError, match="finite"):
+        parse_action('{"action": "move_to", "params": {"x": Infinity, "y": 64, "z": 10}}')
+
+    with pytest.raises(ActionParseError, match="finite"):
+        parse_action('{"action": "mine", "params": {"x": 1, "y": -Infinity, "z": 10}}')
+
+
+def test_numeric_string_overflowing_to_inf_is_rejected():
+    # float("1e999") == inf via the numeric-string coercion path.
+    with pytest.raises(ActionParseError, match="finite"):
+        parse_action('{"action": "move_to", "params": {"x": "1e999", "y": 64, "z": 10}}')
+
+
+def test_ordinary_finite_numbers_still_pass():
+    action = parse_action('{"action": "move_to", "params": {"x": -12.5, "y": "64", "z": 1e3}}')
+    assert action.params == {"x": -12.5, "y": 64.0, "z": 1000.0}

@@ -372,3 +372,168 @@ def test_reflex_runner_preempts_a_real_in_flight_move_to():
             pass
         if final_position is not None:
             print(f"bot's final position after teardown: {final_position}")
+
+
+@pytest.mark.integration
+def test_craft_reports_the_honest_inventory_delta():
+    """Live validation of the honest craft() (review issue 7): the positive
+    path -- ingredients present, recipe executes, output actually lands in
+    the inventory -- cannot be proven with stub bots. Uses RCON to control
+    the inventory exactly.
+
+    Also validates the crafting-table half indirectly: oak_planks is a 2x2
+    recipe (no table needed); the wooden_pickaxe leg below places a real
+    crafting table within reach and requires craft() to find and use it.
+    """
+    client = LeafClient(LEAF_DIR)
+    client.start()
+    try:
+        time.sleep(8)  # let the real mineflayer bot connect and spawn
+
+        _prepare_arena()
+
+        # A clean, known inventory: exactly one oak log, nothing else.
+        _rcon_command(f"clear {BOT_USERNAME}")
+        _rcon_command(f"give {BOT_USERNAME} minecraft:oak_log 1")
+        time.sleep(1)  # let the give reach the bot's client-side inventory
+
+        state = client.call("get_world_state", {})
+        logs = [i for i in state["inventory"] if i["name"] == "oak_log"]
+        assert logs and logs[0]["count"] == 1, state["inventory"]
+
+        # 2x2 recipe: 1 log -> 4 planks per recipe execution. The old craft()
+        # would have echoed the REQUESTED count (1) back; the honest one must
+        # report the measured delta (4).
+        result = client.call("craft", {"item": "oak_planks", "count": 1})
+        assert result["crafted"] is True, result
+        after = client.call("get_world_state", {})
+        planks = sum(i["count"] for i in after["inventory"] if i["name"] == "oak_planks")
+        assert result["count"] == planks, (
+            f"craft reported count={result['count']} but the inventory holds {planks}"
+        )
+        assert planks == 4, after["inventory"]
+
+        # Table recipe leg: wooden_pickaxe needs a crafting table. Place a
+        # real one within interaction range and give the ingredients.
+        pos = after["position"]
+        table_pos = (int(pos["x"]) + 1, int(pos["y"]), int(pos["z"]) + 1)
+        _rcon_command(
+            f"setblock {table_pos[0]} {table_pos[1]} {table_pos[2]} minecraft:crafting_table"
+        )
+        _rcon_command(f"give {BOT_USERNAME} minecraft:stick 2")
+        time.sleep(1)
+
+        result = client.call("craft", {"item": "wooden_pickaxe", "count": 1})
+        assert result["crafted"] is True, (
+            f"table recipe failed despite a crafting table at {table_pos}: {result}"
+        )
+        assert result["count"] == 1, result
+
+        # And the honest-failure side against the live server: no diamonds.
+        result = client.call("craft", {"item": "diamond_pickaxe", "count": 1})
+        assert result["crafted"] is False and result["count"] == 0, result
+        assert result.get("reason"), result
+    finally:
+        try:
+            _rcon_command(f"clear {BOT_USERNAME}")
+        except Exception:
+            pass
+        final_position = None
+        try:
+            final_position = _return_bot_to_safe_ground(client)
+        except Exception as exc:  # pragma: no cover - best effort teardown
+            print(f"WARNING: failed to return bot to safe ground: {exc!r}")
+        finally:
+            client.stop()
+        try:
+            _rcon_command("gamerule doMobSpawning true")
+        except Exception:
+            pass
+        if final_position is not None:
+            print(f"bot's final position after teardown: {final_position}")
+
+
+@pytest.mark.integration
+def test_low_hp_reflex_eats_when_food_is_available():
+    """Live validation of the spec section 4 row "HP < 6 -> eat if available,
+    else flee" (review issue 8): a real damaged bot holding real bread must
+    EAT (the leaf's consume path working end to end), not just flee.
+
+    Built like the creeper test: the world_state handed to Reflex is
+    constructed from real leaf perception, with hp_drop_this_tick pinned to 0
+    so the trigger fires on low absolute HP (the eat case), not on a sudden
+    drop (the flee case).
+    """
+    from mc_agent.reflex import Reflex as ReflexClass
+
+    client = LeafClient(LEAF_DIR)
+    client.start()
+    try:
+        time.sleep(8)
+
+        _prepare_arena()
+        _rcon_command(f"clear {BOT_USERNAME}")
+        _rcon_command(f"give {BOT_USERNAME} minecraft:bread 4")
+        heal = _rcon_command(f"effect give {BOT_USERNAME} minecraft:instant_health 1 10 true")
+        assert "No entity was found" not in heal, heal
+        # Vanilla refuses plain food at a full hunger bar, so the eat would
+        # no-op at food=20. Drain some hunger deterministically first (the
+        # hunger effect converts to exhaustion over time: ~0.1 * (level+1)
+        # per second; 8s at level 40 drains roughly 8 food points).
+        _rcon_command(f"effect give {BOT_USERNAME} minecraft:hunger 8 40")
+        time.sleep(9)
+        # Drop the bot to 4 HP (below the trigger's 6) without killing it.
+        _rcon_command(f"damage {BOT_USERNAME} 16")
+        time.sleep(1)
+
+        state = client.call("get_world_state", {})
+        assert state["health"] < 6, f"damage did not take: health={state['health']}"
+        assert 6 <= state["food"] < 20, (
+            f"hunger drain missed its window (food={state['food']}): need <20 so "
+            "the bot CAN eat, and >=6 so the hunger trigger is not the one firing"
+        )
+        assert any(i["name"] == "bread" for i in state["inventory"]), state["inventory"]
+
+        reflex = ReflexClass(client)
+        world_state = {
+            "position": state["position"],
+            "health": state["health"],
+            "food": state["food"],
+            "air": 20,
+            "fall_distance": 0,
+            "nearby_hostiles_within_4": False,
+            "hp_drop_this_tick": 0,  # quiet low-HP, not an active attack
+        }
+        event = reflex.tick(world_state)
+
+        assert event is not None and event.trigger == "low_hp_combat"
+        assert event.action_taken == "eat", (
+            f"expected the eat mitigation with bread in inventory, got "
+            f"{event.action_taken} ({event.action_result})"
+        )
+        assert event.action_result and event.action_result.get("ate") is True
+
+        # The bread was really consumed on the real server.
+        time.sleep(1)
+        after = client.call("get_world_state", {})
+        bread_after = sum(i["count"] for i in after["inventory"] if i["name"] == "bread")
+        assert bread_after == 3, after["inventory"]
+    finally:
+        try:
+            _rcon_command(f"clear {BOT_USERNAME}")
+            _rcon_command(f"effect give {BOT_USERNAME} minecraft:instant_health 1 10 true")
+        except Exception:
+            pass
+        final_position = None
+        try:
+            final_position = _return_bot_to_safe_ground(client)
+        except Exception as exc:  # pragma: no cover - best effort teardown
+            print(f"WARNING: failed to return bot to safe ground: {exc!r}")
+        finally:
+            client.stop()
+        try:
+            _rcon_command("gamerule doMobSpawning true")
+        except Exception:
+            pass
+        if final_position is not None:
+            print(f"bot's final position after teardown: {final_position}")

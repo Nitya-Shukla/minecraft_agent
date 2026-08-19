@@ -257,6 +257,79 @@ def test_trigger_priority_order_actually_governs_check():
         reflex_module.TRIGGER_PRIORITY[:] = original_priority
 
 
+# ---------------------------------------------------------------------------
+# Spec section 4: "HP < 6 -> eat if available, else flee" (review issue 8)
+# ---------------------------------------------------------------------------
+
+class PerMethodLeaf:
+    """Scripted per-method results; records call order."""
+
+    def __init__(self, results):
+        self.results = dict(results)
+        self.calls = []
+
+    def call(self, method, params, timeout=10.0):
+        self.calls.append((method, params))
+        return dict(self.results.get(method, {"ok": True}))
+
+    def methods(self):
+        return [m for m, _ in self.calls]
+
+
+def test_low_hp_alone_eats_first_when_food_is_available():
+    leaf = PerMethodLeaf({"eat": {"ate": True, "item": "bread"}})
+    reflex = Reflex(leaf)
+
+    event = reflex.tick(_state(health=3))
+
+    assert event.trigger == "low_hp_combat"
+    assert event.action_taken == "eat"
+    assert leaf.methods() == ["eat"]  # ate successfully: no flee needed
+    assert event.action_result == {"ate": True, "item": "bread"}
+
+
+def test_low_hp_alone_flees_when_no_food_is_available():
+    leaf = PerMethodLeaf({"eat": {"ate": False, "item": None}})
+    reflex = Reflex(leaf)
+
+    event = reflex.tick(_state(health=3))
+
+    assert event.trigger == "low_hp_combat"
+    assert event.action_taken == "flee_to_last_safe_position"
+    assert leaf.methods() == ["eat", "move_to"]
+
+
+def test_low_hp_alone_flees_when_the_eat_call_raises():
+    class EatRaisesLeaf(PerMethodLeaf):
+        def call(self, method, params, timeout=10.0):
+            if method == "eat":
+                self.calls.append((method, params))
+                raise RuntimeError("leaf hiccup")
+            return super().call(method, params, timeout)
+
+    leaf = EatRaisesLeaf({})
+    reflex = Reflex(leaf)
+
+    event = reflex.tick(_state(health=3))
+
+    assert event.action_taken == "flee_to_last_safe_position"
+    assert leaf.methods() == ["eat", "move_to"]
+
+
+def test_sudden_hp_drop_flees_immediately_without_trying_to_eat():
+    """The spec's other low-HP row: "HP drop >4 in one tick -> flee". Under
+    active attack, stopping to chew is the wrong move -- eat only applies to
+    the quiet "HP < 6" case."""
+    leaf = PerMethodLeaf({})
+    reflex = Reflex(leaf)
+
+    event = reflex.tick(_state(hp_drop_this_tick=10))
+
+    assert event.trigger == "low_hp_combat"
+    assert event.action_taken == "flee_to_last_safe_position"
+    assert leaf.methods() == ["move_to"]
+
+
 # ===========================================================================
 # The ReflexRunner: the thread that makes Reflex an actual safety layer.
 # Everything below runs against fakes; the live-server flavor of the
@@ -444,13 +517,43 @@ def test_hp_drop_over_4_across_two_ticks_fires_low_hp_combat():
     assert event is not None and event.trigger == "low_hp_combat"
 
 
-def test_same_trigger_is_suppressed_within_the_cooldown_window():
+def test_same_trigger_within_cooldown_still_mitigates_but_counts_once():
+    """SAFETY-CRITICAL (review issue 1): the retrigger cooldown exists so
+    "3 firings of the same trigger -> abort the episode" counts DISTINCT
+    dangers, not ticks. It must gate only the count and the Director note.
+    A danger that persists (or recurs -- e.g. the Director walking back
+    toward the creeper 3s after the first flee) must still get the full
+    abort + mitigation on EVERY tick the condition holds; before this fix,
+    tick_once returned before the mitigation and the bot died with the
+    safety layer deliberately silent."""
     leaf = ScriptedStateLeaf([_leaf_state(air=2)])
-    runner = ReflexRunner(leaf, director=FakeDirector(), retrigger_cooldown=60.0)
+    director = FakeDirector()
+    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=60.0)
 
-    assert runner.tick_once() is not None
-    assert runner.tick_once() is None  # same continuous danger, one firing
-    assert len(leaf.method_calls("abort")) == 1
+    first = runner.tick_once()
+    second = runner.tick_once()
+
+    assert first is not None and first.counted is True
+    # The persisting danger is STILL preempted and mitigated on the second
+    # tick -- abort and the surface move_to both fire again...
+    assert second is not None and second.trigger == "drowning"
+    assert second.counted is False
+    assert len(leaf.method_calls("abort")) == 2
+    assert len(leaf.method_calls("move_to")) == 2
+    # ...but it is only COUNTED once: the Director sees one note, so one
+    # continuous danger cannot burn the 3-strikes episode-abort budget.
+    assert len(director.events) == 1
+
+
+def test_cooldown_expiry_makes_the_same_persisting_trigger_count_again():
+    leaf = ScriptedStateLeaf([_leaf_state(air=2)])
+    director = FakeDirector()
+    runner = ReflexRunner(leaf, director=director, retrigger_cooldown=0.05)
+
+    assert runner.tick_once().counted is True
+    time.sleep(0.08)  # cooldown elapses while the danger persists
+    assert runner.tick_once().counted is True
+    assert len(director.events) == 2
 
 
 def test_cooldown_zero_lets_the_same_trigger_refire_each_tick():

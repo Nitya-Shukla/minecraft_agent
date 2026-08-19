@@ -22,11 +22,17 @@ FAKE_LEAF = textwrap.dedent("""
         with open(marker_path, "a") as f:
             f.write(str(os.getpid()) + "\\n")
     out_lock = threading.Lock()
+    frozen = threading.Event()
     def reply(obj):
         with out_lock:
             sys.stdout.write(json.dumps(obj) + "\\n")
             sys.stdout.flush()
     def handle(msg):
+        if frozen.is_set():
+            return  # genuinely unresponsive: answers NOTHING, not even abort
+        if msg["method"] == "hang_hard":
+            frozen.set()
+            return
         if msg["method"] == "slow":
             time.sleep(msg["params"].get("s", 5))
         if msg["method"] == "boom":
@@ -79,11 +85,40 @@ def test_crash_raises_leaf_error_and_respawns(fake_leaf_dir):
     assert result == {"echo": {"y": 2}}
     client.stop()
 
-def test_timeout_respawns_process_on_next_call(fake_leaf_dir):
-    """A timeout on a stuck-but-alive process must trigger a respawn, same
-    as a crash. Reproduces bug #2: previously only the crash branch called
-    stop(), so a merely-stuck process (not exited) survived and was reused
-    on the next call.
+def test_timeout_on_genuinely_stuck_process_tears_it_down_and_respawns(fake_leaf_dir):
+    """The original guarantee, kept with a new mechanism: a process that is
+    GENUINELY unresponsive (answers nothing, not even the abort probe) is
+    torn down on timeout and a fresh one is spawned on the next call. The
+    fake's "hang_hard" freezes the whole process: no reply to the request,
+    no reply to the follow-up abort probe.
+    """
+    leaf_dir, script = fake_leaf_dir
+    client = LeafClient(leaf_dir, command=[sys.executable, str(script)],
+                        probe_timeout=0.5)
+    client.start()
+    old_pid = client._proc.pid
+
+    with pytest.raises(LeafTimeoutError):
+        client.call("hang_hard", {}, timeout=1)
+
+    # After the probe also went unanswered, the client must have torn down
+    # the stuck process rather than leaving it running for reuse.
+    assert client._proc is None
+
+    result = client.call("echo", {"z": 3}, timeout=5)
+    assert result == {"echo": {"z": 3}}
+    new_pid = client._proc.pid
+    assert new_pid != old_pid, "expected a freshly spawned process after a timeout"
+    client.stop()
+
+
+def test_timeout_on_responsive_process_leaves_it_alive(fake_leaf_dir):
+    """Review issue 4: with the concurrent transport, "timeout" no longer
+    implies "hung" -- a reflex get_world_state arriving 0.1s late because
+    Node was mid-pathfind or in GC must NOT kill the leaf and disconnect
+    the bot mid-goal. The fake's "slow" process still answers the abort
+    probe immediately, proving it is healthy; the call still times out for
+    its caller, but the process survives and is reused.
     """
     leaf_dir, script = fake_leaf_dir
     client = LeafClient(leaf_dir, command=[sys.executable, str(script)])
@@ -91,16 +126,12 @@ def test_timeout_respawns_process_on_next_call(fake_leaf_dir):
     old_pid = client._proc.pid
 
     with pytest.raises(LeafTimeoutError):
-        client.call("slow", {}, timeout=1)
+        client.call("slow", {"s": 3}, timeout=1)
 
-    # After a timeout, the client must have torn down the stuck process
-    # rather than leaving it running for reuse.
-    assert client._proc is None
-
-    result = client.call("echo", {"z": 3}, timeout=5)
-    assert result == {"echo": {"z": 3}}
-    new_pid = client._proc.pid
-    assert new_pid != old_pid, "expected a freshly spawned process after a timeout"
+    assert client._proc is not None, "healthy process was killed for one late reply"
+    assert client._proc.pid == old_pid
+    assert client._proc.poll() is None
+    assert client.call("echo", {"k": 1}, timeout=5) == {"echo": {"k": 1}}
     client.stop()
 
 def test_concurrent_calls_after_crash_respawn_exactly_once(fake_leaf_dir_marker):
@@ -259,46 +290,203 @@ def test_stop_takes_the_lock(fake_leaf_dir):
     assert not t.is_alive()
     assert client._proc is None
 
-def test_concurrent_stop_during_timed_out_call_raises_timeout_not_attribute_error(fake_leaf_dir):
-    """Regression: after q.get() timed out, the cleanup path dereferenced
-    self._proc.poll(); if another thread had stop()ped in the meantime,
-    self._proc was None and the caller got AttributeError instead of
-    LeafTimeoutError.
+def test_concurrent_stop_fails_the_in_flight_call_immediately(fake_leaf_dir):
+    """Review issue 4 (EOF half): teardown must push a sentinel into every
+    pending queue, so an in-flight waiter fails IMMEDIATELY with a clear
+    LeafError instead of sitting out its own full timeout (previously the
+    reader thread exited silently on EOF and this waiter burned its whole
+    2s -- with the real 60s action timeout, a whole minute). Also still
+    covers the original regression: never an AttributeError from the
+    cleanup path.
     """
     leaf_dir, script = fake_leaf_dir
     client = LeafClient(leaf_dir, command=[sys.executable, str(script)])
     client.start()
 
     raised: list = []
+    failed_at: list = []
 
     def slow_worker() -> None:
         try:
-            client.call("slow", {}, timeout=2)
+            client.call("slow", {"s": 30}, timeout=20)
         except Exception as exc:
             raised.append(exc)
+            failed_at.append(time.monotonic())
 
     t = threading.Thread(target=slow_worker)
     t.start()
     time.sleep(0.5)  # slow call is in flight and waiting on its slot
+    stopped_at = time.monotonic()
     client.stop()    # concurrent teardown: self._proc becomes None
     t.join(timeout=10)
 
     assert len(raised) == 1
-    assert isinstance(raised[0], LeafTimeoutError), (
-        f"expected LeafTimeoutError, got {type(raised[0]).__name__}: {raised[0]}"
+    assert isinstance(raised[0], LeafError), (
+        f"expected LeafError, got {type(raised[0]).__name__}: {raised[0]}"
     )
+    assert "exited" in str(raised[0]) or "stopped" in str(raised[0])
+    # "Immediately": nowhere near the call's own 20s timeout.
+    assert failed_at[0] - stopped_at < 5.0
+
+
+def test_crash_fails_every_pending_waiter_immediately(fake_leaf_dir):
+    """Several calls in flight when the process dies: ALL of them must fail
+    promptly via the EOF sentinel, not serially wait out their own timeouts."""
+    leaf_dir, script = fake_leaf_dir
+    client = LeafClient(leaf_dir, command=[sys.executable, str(script)])
+    client.start()
+
+    errors: list = []
+    barrier = threading.Barrier(3)
+
+    def waiter() -> None:
+        barrier.wait()
+        try:
+            client.call("slow", {"s": 30}, timeout=20)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=waiter) for _ in range(2)]
+    for t in threads:
+        t.start()
+    barrier.wait()
+    time.sleep(0.5)  # both slow calls in flight
+    started = time.monotonic()
+    with pytest.raises(LeafError):
+        client.call("boom", {}, timeout=10)
+    for t in threads:
+        t.join(timeout=10)
+    elapsed = time.monotonic() - started
+
+    assert len(errors) == 2
+    assert all(isinstance(e, LeafError) for e in errors), errors
+    assert elapsed < 5.0, f"pending waiters took {elapsed:.1f}s to fail after the crash"
+
+
+def test_nonfinite_params_raise_leaf_error_without_touching_the_process(fake_leaf_dir):
+    """Review issue 3 (wire half): json.dumps would emit literal NaN, which
+    Node's JSON.parse rejects -- the line would be dropped and the call
+    would hang for its full timeout, after which the old timeout path
+    killed the leaf. allow_nan=False turns it into an immediate, clear
+    LeafError, and the healthy process is left completely alone.
+    """
+    leaf_dir, script = fake_leaf_dir
+    client = LeafClient(leaf_dir, command=[sys.executable, str(script)])
+    client.start()
+    pid = client._proc.pid
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(LeafError):
+            client.call("move_to", {"x": bad, "y": 64, "z": 10}, timeout=5)
+
+    assert client._pending == {}, "unserializable call leaked a pending slot"
+    assert client._proc is not None and client._proc.pid == pid
+    assert client.call("echo", {"x": 1}, timeout=5) == {"echo": {"x": 1}}
+    client.stop()
+
+
+def test_respawn_storm_is_bounded_by_backoff(tmp_path):
+    """Review issue 5 (spec section 6: auto-reconnect WITH backoff). When the
+    Minecraft server is down, the real Node leaf exits immediately on the
+    failed connection -- and the unstoppable 10 Hz reflex loop plus status
+    polls used to respawn it on every single call, ~10+ processes/second
+    forever. With backoff, a hammering caller gets fast, clear
+    "leaf down, retrying in Ns" errors and the actual spawn count stays
+    bounded and growing-interval-spaced.
+    """
+    script = tmp_path / "dies.py"
+    marker = tmp_path / "spawns.log"
+    script.write_text(
+        "import sys, os" + chr(10)
+        + f"open({str(marker)!r}, 'a').write(str(os.getpid()) + chr(10))" + chr(10)
+        + "sys.exit(1)" + chr(10)
+    )
+    client = LeafClient(tmp_path, command=[sys.executable, str(script)],
+                        backoff_base=0.2, backoff_max=1.0)
+
+    errors: list = []
+    deadline = time.monotonic() + 1.5
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        try:
+            client.call("echo", {}, timeout=1)
+        except LeafError as exc:
+            errors.append(str(exc))
+        except LeafTimeoutError as exc:
+            errors.append(str(exc))
+        time.sleep(0.005)  # ~200 calls/s: a harsher hammer than the 10 Hz reflex
+
+    spawns = marker.read_text().strip().splitlines() if marker.exists() else []
+    assert attempts > 50, "test harness too slow to prove anything"
+    # Without backoff this would be ~one spawn per attempt (hundreds).
+    assert len(spawns) <= 8, (
+        f"{len(spawns)} spawns in 1.5s across {attempts} attempts -- backoff absent"
+    )
+    assert any("retrying in" in e for e in errors), (
+        "expected clear 'leaf down, retrying in Ns' errors during the backoff window"
+    )
+    client.stop()
+
+
+def test_backoff_resets_after_a_successful_call(fake_leaf_dir):
+    leaf_dir, script = fake_leaf_dir
+    client = LeafClient(leaf_dir, command=[sys.executable, str(script)],
+                        backoff_base=0.2, backoff_max=1.0)
+    client.start()
+
+    # Two crashes in a row: the second one lands us inside a backoff window.
+    with pytest.raises(LeafError):
+        client.call("boom", {}, timeout=5)
+    with pytest.raises(LeafError):
+        client.call("boom", {}, timeout=5)
+
+    # Wait the window out; the next call succeeds and must clear the state...
+    time.sleep(0.3)
+    assert client.call("echo", {"a": 1}, timeout=5) == {"echo": {"a": 1}}
+    assert client._spawn_failures == 0
+
+    # ...so a single later crash respawns immediately again (first failure is
+    # always retried without delay -- a lone hiccup costs nothing).
+    with pytest.raises(LeafError):
+        client.call("boom", {}, timeout=5)
+    assert client.call("echo", {"b": 2}, timeout=5) == {"echo": {"b": 2}}
+    client.stop()
+
+
+def test_close_latches_shutdown_and_refuses_respawn(fake_leaf_dir_marker):
+    """Review issue 8: main()'s finally used to race the unstoppable reflex
+    thread, whose next tick respawned Node before process exit -- leaving a
+    ghost player logged into the server. close() stops the process AND
+    latches, so any late call from the reflex thread gets a clear error
+    instead of a fresh Node process.
+    """
+    leaf_dir, script, marker = fake_leaf_dir_marker
+    client = LeafClient(leaf_dir, command=[sys.executable, str(script), str(marker)])
+    client.start()
+    assert client.call("echo", {"a": 1}, timeout=5) == {"echo": {"a": 1}}
+
+    client.close()
+
+    assert client._proc is None
+    with pytest.raises(LeafError, match="clos"):
+        client.call("get_world_state", {}, timeout=5)
+    # No new process was spawned by the refused call.
+    assert len(marker.read_text().strip().splitlines()) == 1
 
 def test_timeout_does_not_kill_a_process_respawned_by_another_thread(fake_leaf_dir_marker):
-    """The timed-out call's teardown must only stop the process it actually
-    wrote to. If another thread already tore it down and respawned a fresh
-    one, the timeout cleanup must leave that fresh process alone.
+    """The failing call's cleanup must only ever touch the process it
+    actually wrote to. If another thread already tore it down and respawned
+    a fresh one, the cleanup must leave that fresh process alone. (The
+    in-flight call now fails fast with LeafError via the exit sentinel when
+    its process is stopped, rather than waiting out its timeout.)
     """
     leaf_dir, script, marker = fake_leaf_dir_marker
     client = LeafClient(leaf_dir, command=[sys.executable, str(script), str(marker)])
     client.start()
 
     def slow_worker() -> None:
-        with pytest.raises(LeafTimeoutError):
+        with pytest.raises((LeafError, LeafTimeoutError)):
             client.call("slow", {}, timeout=2)
 
     t = threading.Thread(target=slow_worker)

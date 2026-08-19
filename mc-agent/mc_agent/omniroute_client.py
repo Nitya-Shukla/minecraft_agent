@@ -1,6 +1,6 @@
 from openai import OpenAI
 
-from mc_agent.config import OMNIROUTE_BASE_URL, FAST_MODEL
+from mc_agent.config import OMNIROUTE_BASE_URL, OMNIROUTE_TIMEOUT, FAST_MODEL
 
 
 class OmniRouteCallFailed(Exception):
@@ -8,8 +8,13 @@ class OmniRouteCallFailed(Exception):
 
 
 class OmniRouteClient:
-    def __init__(self, base_url: str = OMNIROUTE_BASE_URL, api_key: str = "not-needed"):
-        self._client = OpenAI(base_url=base_url, api_key=api_key)
+    def __init__(self, base_url: str = OMNIROUTE_BASE_URL, api_key: str = "not-needed",
+                 timeout: float = OMNIROUTE_TIMEOUT):
+        # Explicit request timeout: the SDK default lets a hung gateway stall
+        # a single request for minutes, and the Director multiplies that by
+        # its retry and failure budgets. A local gateway that hasn't answered
+        # in OMNIROUTE_TIMEOUT seconds is down, not slow.
+        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
 
     def chat(self, messages: list[dict], model: str = FAST_MODEL) -> str:
         # OmniRoute already fails over across its own provider pool internally

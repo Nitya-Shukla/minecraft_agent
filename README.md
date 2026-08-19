@@ -208,12 +208,23 @@ Honest list of what still isn't done or proven:
   calls `place` with `item: null`, which safely returns `placed: false` when
   nothing suitable is held — the bot detects the fall but usually cannot yet
   catch itself.
-- **`scripts/run_smoke_test.py`'s narrative is stale.** It still describes the
-  pre-loop world ("get_status will report acting forever"); with the loop
-  live, a smoke run should now poll for a real terminal state. Update it when
-  next run against live infra.
+- **No last-safe-position tracking.** Spec §4's "flee toward
+  last-safe-position" is approximated: the flee target is computed as
+  directly-away-from-the-threat when a threat position is known, else a
+  vertical retreat (documented above `_ACTIONS` in `mc_agent/reflex.py`,
+  alongside the LoS and 20→10 Hz deviations). The "HP < 6 → eat if
+  available, else flee" half of that spec row IS implemented.
+- **`craft()`'s positive path is unverified against a live server.** It now
+  reports the honest inventory delta (never the requested count) and retries
+  recipes against a crafting table within reach, but only the failure paths
+  are covered by unit tests; the live crafting test
+  (`tests/integration/test_reflex_chaos.py::test_craft_reports_the_honest_inventory_delta`)
+  has not yet been run against a real Paper server. Note also that
+  `bot.craft(recipe, count, ...)`'s `count` is recipe *executions*, not output
+  items (1 log → 4 planks per execution) — the honest delta in the result is
+  what the Director should trust.
 
-Also deferred (each needs real design work, not a mechanical fix): `craft()`'s
-count reporting and crafting-table support, skill promotion/reuse in the loop
-(the skills store is read via `list_skills` but the Director does not yet
-promote or replay skills), and `eta_estimate` in `get_status`.
+Also deferred (each needs real design work, not a mechanical fix): skill
+promotion/reuse in the loop (the skills store is read via `list_skills` but
+the Director does not yet promote or replay skills), and `eta_estimate` in
+`get_status`.

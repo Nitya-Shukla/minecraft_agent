@@ -11,7 +11,7 @@ import assert from 'node:assert'
 import { PassThrough } from 'node:stream'
 import readline from 'node:readline'
 import { Vec3 } from 'vec3'
-import { get_world_state, abort, move_to, mine } from '../primitives.mjs'
+import { get_world_state, abort, move_to, mine, craft } from '../primitives.mjs'
 import { attachRpc } from '../index.mjs'
 
 function stubBot(entities, overrides = {}) {
@@ -341,4 +341,111 @@ test('a rejecting primitive produces an error envelope without killing other in-
   assert.deepStrictEqual(await h.nextResponse(), { id: 2, error: 'kaboom' })
   releaseSlow()
   assert.deepStrictEqual(await h.nextResponse(), { id: 1, result: { ok: true } })
+})
+
+// --- craft: honest inventory-delta reporting + crafting-table support ---
+// (review issue 7: the old craft passed `null` for the table -- restricting
+// it to 2x2 recipes -- and echoed the REQUESTED count back with `crafted:
+// true` without ever checking the inventory: the same "silent lie" class
+// already fixed in move_to and mine.)
+
+function craftBot({ recipes2x2 = [], recipesTable = [], tableBlock = null,
+                    items = [], craftImpl = null } = {}) {
+  const inv = items.map((i) => ({ ...i })) // mutable inventory
+  const recipesForCalls = []
+  const craftCalls = []
+  const bot = {
+    registry: { itemsByName: { stick: { id: 800 }, oak_planks: { id: 801 } } },
+    inventory: { items: () => inv.map((i) => ({ ...i })) },
+    recipesFor: (id, meta, min, table) => {
+      recipesForCalls.push({ id, table })
+      return table ? recipesTable : recipes2x2
+    },
+    findBlock: () => tableBlock,
+    craft: async (recipe, count, table) => {
+      craftCalls.push({ recipe, count, table })
+      if (craftImpl) return craftImpl(recipe, count, table, inv)
+    },
+  }
+  return { bot, inv, recipesForCalls, craftCalls }
+}
+
+test('craft reports the ACTUAL inventory delta, never the requested count', async () => {
+  // The model asks for 1 stick; the recipe execution actually yields 4.
+  const { bot } = craftBot({
+    recipes2x2: [{ id: 'stick_recipe' }],
+    craftImpl: (recipe, count, table, inv) => { inv.push({ name: 'stick', count: 4 }) },
+  })
+  const res = await craft(bot, { item: 'stick', count: 1 })
+  assert.strictEqual(res.crafted, true)
+  assert.strictEqual(res.count, 4)
+})
+
+test('craft returns crafted:false when bot.craft resolves but the inventory did not change', async () => {
+  // bot.craft() resolving proves nothing (same class as move_to/mine): a
+  // server-rejected craft used to be reported as {crafted:true, count:N}.
+  const { bot } = craftBot({
+    recipes2x2: [{ id: 'stick_recipe' }],
+    craftImpl: () => {}, // resolves cleanly, crafts nothing
+  })
+  const res = await craft(bot, { item: 'stick', count: 2 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.count, 0)
+  assert.ok(res.reason, 'an honest failure must say why')
+})
+
+test('craft falls back to a nearby crafting table when no 2x2 recipe exists', async () => {
+  const table = { name: 'crafting_table', position: new Vec3(1, 64, 1) }
+  const { bot, craftCalls, recipesForCalls } = craftBot({
+    recipes2x2: [],                       // nothing craftable in-hand...
+    recipesTable: [{ id: 'table_recipe' }], // ...but the table recipe exists
+    tableBlock: table,
+    craftImpl: (recipe, count, tbl, inv) => { inv.push({ name: 'stick', count: 4 }) },
+  })
+  const res = await craft(bot, { item: 'stick', count: 1 })
+  assert.strictEqual(res.crafted, true)
+  assert.strictEqual(res.count, 4)
+  // The table recipe was queried AND the table was passed to bot.craft.
+  assert.ok(recipesForCalls.some((c) => c.table === table))
+  assert.strictEqual(craftCalls[0].table, table)
+})
+
+test('craft reports crafted:false with a reason when no recipe is satisfiable anywhere', async () => {
+  const { bot, craftCalls } = craftBot({ recipes2x2: [], recipesTable: [], tableBlock: null })
+  const res = await craft(bot, { item: 'stick', count: 1 })
+  assert.strictEqual(res.crafted, false)
+  assert.strictEqual(res.count, 0)
+  assert.ok(res.reason)
+  assert.strictEqual(craftCalls.length, 0)
+})
+
+test('craft reports crafted:false for an unknown item', async () => {
+  const { bot } = craftBot({})
+  const res = await craft(bot, { item: 'definitely_not_an_item', count: 1 })
+  assert.deepStrictEqual(res, { crafted: false, count: 0, reason: 'unknown_item' })
+})
+
+test('craft reports a partial result honestly when bot.craft rejects midway', async () => {
+  const { bot } = craftBot({
+    recipes2x2: [{ id: 'stick_recipe' }],
+    craftImpl: (recipe, count, table, inv) => {
+      inv.push({ name: 'stick', count: 4 }) // one execution landed...
+      throw new Error('missing ingredient') // ...then it ran dry
+    },
+  })
+  const res = await craft(bot, { item: 'stick', count: 3 })
+  assert.strictEqual(res.crafted, true) // something WAS crafted
+  assert.strictEqual(res.count, 4)      // exactly what landed, no more
+  assert.match(res.reason, /missing ingredient/)
+})
+
+test('craft counts pre-existing stacks correctly (delta, not total)', async () => {
+  const { bot } = craftBot({
+    recipes2x2: [{ id: 'stick_recipe' }],
+    items: [{ name: 'stick', count: 10 }],
+    craftImpl: (recipe, count, table, inv) => { inv.push({ name: 'stick', count: 4 }) },
+  })
+  const res = await craft(bot, { item: 'stick', count: 1 })
+  assert.strictEqual(res.crafted, true)
+  assert.strictEqual(res.count, 4) // NOT 14
 })

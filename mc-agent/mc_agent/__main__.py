@@ -86,7 +86,12 @@ def main() -> None:
     finally:
         # The Node leaf is a child process holding a live Minecraft connection;
         # leaving it orphaned would keep a ghost player logged into the server.
-        leaf.stop()
+        # close() (not stop()) latches shutdown: the unstoppable reflex
+        # thread's next tick would otherwise race this teardown and respawn
+        # Node just before exit -- exactly the ghost player the line above
+        # warns about. After close(), any late reflex call gets a clear
+        # "leaf client is closed" error instead of a fresh process.
+        leaf.close()
 
 
 if __name__ == "__main__":

@@ -430,9 +430,184 @@ def test_world_state_unavailable_repeatedly_marks_blocked_not_crash(tmp_path):
 
     leaf = FakeLeaf()
     leaf.world_state = LeafTimeoutError("'get_world_state' timed out after 5.0s")
-    director = _director(tmp_path, leaf=leaf, max_consecutive_failures=3)
+    director = _director(tmp_path, leaf=leaf, max_consecutive_failures=3,
+                         spawn_grace=0.2, spawn_poll=0.02)
     result = director.set_goal("get wood")
     assert _wait_terminal(director, result["goal_id"]) == "blocked"
+
+
+# ---------------------------------------------------------------------------
+# Infra failures are not game failures (spec section 6, review issue 2):
+# "Minecraft server down -> Director stops planning WITHOUT marking the goal
+# failed". Leaf errors/timeouts, world-state unavailability and OmniRoute
+# outages must never write failure-index rows -- those rows feed the
+# hard-block guarantee, and junk in them permanently poisons real goals.
+# ---------------------------------------------------------------------------
+
+def _assert_infra_abort(director, goal_id, goal_text):
+    episode = get_episode(director._conn, director._goals[goal_id].episode_id)
+    assert episode["outcome"] == "aborted", episode["outcome"]
+    assert "infra" in (episode["death_cause"] or ""), episode["death_cause"]
+    goal_sig = director._normalize_goal(goal_text)
+    assert lookup_blockers(director._conn, goal_sig) == [], (
+        "an infra failure polluted the failure index"
+    )
+
+
+def test_spawn_grace_expiry_aborts_without_failure_record(tmp_path):
+    """THE first-live-run scenario: build_director starts the leaf, the bot
+    takes seconds to spawn, and a set_goal issued in that window used to burn
+    3 `bot_not_spawned` observes in ~0.5s and permanently write a junk
+    failure row for a goal that never ran."""
+    from mc_agent.leaf_client import LeafError
+
+    llm = ScriptedLLM()
+    leaf = FakeLeaf()
+    leaf.world_state = LeafError("bot_not_spawned")
+    director = _director(tmp_path, llm=llm, leaf=leaf,
+                         spawn_grace=0.2, spawn_poll=0.02)
+
+    result = director.set_goal("get wood")
+    state = _wait_terminal(director, result["goal_id"])
+
+    assert state == "blocked"
+    _assert_infra_abort(director, result["goal_id"], "get wood")
+    # The goal never ran: no planning turn was ever burned against a bot
+    # that did not exist.
+    assert llm.planning_calls == []
+
+
+def test_goal_waits_out_a_slow_spawn_then_runs_normally(tmp_path):
+    """The grace period must actually wait -- a bot that spawns 4 polls in
+    gets a completely normal goal run, with zero failure-budget burned."""
+    from mc_agent.leaf_client import LeafError
+
+    class SlowSpawnLeaf(FakeLeaf):
+        def __init__(self):
+            super().__init__()
+            self.state_calls = 0
+
+        def call(self, method, params, timeout=10.0):
+            if method == "get_world_state":
+                self.state_calls += 1
+                if self.state_calls <= 4:
+                    self.calls.append((method, params))
+                    raise LeafError("bot_not_spawned")
+            return super().call(method, params, timeout)
+
+    leaf = SlowSpawnLeaf()
+    director = _director(tmp_path, llm=ScriptedLLM([DONE]), leaf=leaf,
+                         max_consecutive_failures=3,
+                         spawn_grace=5.0, spawn_poll=0.01)
+    result = director.set_goal("get wood")
+    state = _wait_terminal(director, result["goal_id"])
+
+    assert state == "done"
+    episode = get_episode(director._conn, director._goals[result["goal_id"]].episode_id)
+    assert episode["outcome"] == "success"
+    goal_sig = director._normalize_goal("get wood")
+    assert lookup_blockers(director._conn, goal_sig) == []
+
+
+def test_leaf_infra_errors_mid_goal_abort_without_failure_record(tmp_path):
+    """Paper dies mid-goal: every move_to raises LeafError. The goal must
+    stop (state blocked, episode aborted with an infra cause) WITHOUT
+    feeding the failure index -- 'walk to the forest' did not fail, the
+    server did."""
+    from mc_agent.leaf_client import LeafError
+
+    class WalkingLLM(ScriptedLLM):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        def chat(self, messages, model="auto"):
+            content = messages[-1]["content"]
+            if content.startswith("Reduce the following"):
+                return super().chat(messages, model)
+            self.planning_calls.append(messages)
+            self.n += 1
+            return json.dumps({"action": "move_to", "params": {"x": self.n, "y": 64, "z": 0},
+                               "approach": "walk to the forest"})
+
+    leaf = FakeLeaf(results={"move_to": LeafError("mc-leaf process exited (or was stopped) "
+                                                  "while waiting for 'move_to'")})
+    director = _director(tmp_path, llm=WalkingLLM(), leaf=leaf,
+                         max_consecutive_failures=3)
+    result = director.set_goal("get wood")
+    state = _wait_terminal(director, result["goal_id"])
+
+    assert state == "blocked"
+    _assert_infra_abort(director, result["goal_id"], "get wood")
+
+
+def test_world_state_loss_mid_goal_aborts_without_failure_record(tmp_path):
+    from mc_agent.leaf_client import LeafError
+
+    leaf = FakeLeaf()
+
+    def second(_messages):
+        # The server dies right after this planning turn: every later
+        # world-state read raises.
+        leaf.world_state = LeafError("leaf down, retrying in 4.0s")
+        return '{"action": "eat", "params": {}}'
+
+    llm = ScriptedLLM(['{"action": "eat", "params": {}}', second])
+    director = _director(tmp_path, llm=llm, leaf=leaf, max_consecutive_failures=3)
+    result = director.set_goal("have a snack")
+    state = _wait_terminal(director, result["goal_id"])
+
+    assert state == "blocked"
+    _assert_infra_abort(director, result["goal_id"], "have a snack")
+
+
+def test_omniroute_outage_aborts_without_failure_record(tmp_path):
+    class FailingPlansLLM(ScriptedLLM):
+        def chat(self, messages, model="auto"):
+            content = messages[-1]["content"]
+            if content.startswith("Reduce the following"):
+                return super().chat(messages, model)
+            self.planning_calls.append(messages)
+            raise OmniRouteCallFailed("gateway down")
+
+    director = _director(tmp_path, llm=FailingPlansLLM(), max_consecutive_failures=2)
+    result = director.set_goal("get wood")
+    state = _wait_terminal(director, result["goal_id"])
+
+    assert state == "blocked"
+    _assert_infra_abort(director, result["goal_id"], "get wood")
+
+
+def test_game_failures_still_record_failures_after_the_infra_split(tmp_path):
+    """Guard the other side of the split: an honest in-game non-success
+    (move_to that never arrives) is still a REAL failure that must keep
+    feeding the failure index exactly as before."""
+
+    class WalkingLLM(ScriptedLLM):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        def chat(self, messages, model="auto"):
+            content = messages[-1]["content"]
+            if content.startswith("Reduce the following"):
+                return super().chat(messages, model)
+            self.planning_calls.append(messages)
+            self.n += 1
+            return json.dumps({"action": "move_to", "params": {"x": self.n, "y": 64, "z": 0},
+                               "approach": "walk everywhere"})
+
+    leaf = FakeLeaf(results={"move_to": {"arrived": False,
+                                         "position": {"x": 0, "y": 64, "z": 0},
+                                         "aborted": False}})
+    director = _director(tmp_path, llm=WalkingLLM(), leaf=leaf, max_consecutive_failures=3)
+    result = director.set_goal("get wood")
+    assert _wait_terminal(director, result["goal_id"]) == "blocked"
+
+    episode = get_episode(director._conn, director._goals[result["goal_id"]].episode_id)
+    assert episode["outcome"] == "failure"
+    goal_sig = director._normalize_goal("get wood")
+    assert lookup_blockers(director._conn, goal_sig), "game failures must still be recorded"
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +691,43 @@ def test_urgent_goal_preempts_the_active_goal(tmp_path):
     episode = get_episode(director._conn, director._goals[first["goal_id"]].episode_id)
     assert episode["outcome"] == "aborted"
     assert "urgent" in (episode["death_cause"] or "")
+
+
+def test_stop_does_not_hold_the_director_lock_during_the_leaf_abort(tmp_path):
+    """Review issue 8: _do_stop used to call _abort_leaf (a synchronous leaf
+    round-trip, up to 5s on a sick leaf) while holding Director._lock,
+    blocking get_status and reflex bookkeeping for the duration. The abort
+    must happen outside the lock."""
+    abort_entered = threading.Event()
+    release_abort = threading.Event()
+
+    class SlowAbortLeaf(FakeLeaf):
+        def call(self, method, params, timeout=10.0):
+            if method == "abort":
+                abort_entered.set()
+                release_abort.wait(timeout=10)
+            return super().call(method, params, timeout)
+
+    gate = threading.Event()
+    director = _director(tmp_path, llm=ScriptedLLM([lambda m: (gate.wait(10), DONE)[1]]),
+                         leaf=SlowAbortLeaf())
+    result = director.set_goal("get wood")
+
+    stopper = threading.Thread(target=director.stop, args=(result["goal_id"],))
+    stopper.start()
+    try:
+        assert abort_entered.wait(timeout=5), "stop() never reached the leaf abort"
+        # While the abort round-trip is in flight, the Director lock must be
+        # free -- get_status and reflex bookkeeping depend on it.
+        acquired = director._lock.acquire(timeout=1.0)
+        assert acquired, "Director._lock held across the synchronous leaf abort"
+        director._lock.release()
+    finally:
+        release_abort.set()
+        gate.set()
+    stopper.join(timeout=5)
+    assert not stopper.is_alive()
+    _wait_terminal(director, result["goal_id"])
 
 
 # ---------------------------------------------------------------------------

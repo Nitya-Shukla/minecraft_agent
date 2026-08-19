@@ -12,15 +12,23 @@ Termination guards (all config.py values, overridable per-Director for tests):
   - stop() via MCP, or preemption by an urgent goal
   - the hard-block gate: the planner keeps choosing an approach with 3+
     recorded failures (DIRECTOR_MAX_BLOCKED_ATTEMPTS consecutive refusals)
-  - DIRECTOR_MAX_CONSECUTIVE_FAILURES consecutive failed steps (unparseable
-    LLM output after its one retry, OmniRoute failures, leaf errors/timeouts,
-    world state unavailable, or a primitive honestly reporting non-success)
+  - DIRECTOR_MAX_CONSECUTIVE_FAILURES consecutive GAME failures (unparseable
+    LLM output after its one retry, or a primitive honestly reporting
+    non-success) -> _fail(): episode `failure`, failure-index row written
+  - the same threshold of consecutive INFRA failures (leaf errors/timeouts,
+    world state unavailable, OmniRoute outages) -> _infra_abort(): episode
+    `aborted` with an "infra:" cause and NO failure-index row (spec section
+    6: the server/gateway failed, not the goal's approach)
   - DIRECTOR_MAX_REPEATED_ACTIONS identical consecutive proposals (no progress)
   - DIRECTOR_MAX_ITERATIONS as the absolute ceiling
 
+Before the first iteration, _wait_for_spawn polls get_world_state for up to
+DIRECTOR_SPAWN_GRACE seconds so a goal issued while the bot is still logging
+in does not burn any budget on `bot_not_spawned`.
+
 Every termination writes the episode honestly (success / failure / aborted)
-and failure terminations feed the failure index, so the hard-block guarantee
-accumulates real data.
+and only GAME failure terminations feed the failure index, so the hard-block
+guarantee accumulates real data and only real data.
 
 Goal ids are session-scoped handles: they are NOT persisted, because the
 memory schema is owned by memory/db.py and the durable record of an attempt is
@@ -37,6 +45,7 @@ import uuid
 from collections import deque
 
 from mc_agent import config, planner
+from mc_agent.leaf_client import LeafError, LeafTimeoutError
 from mc_agent.memory.db import search
 from mc_agent.memory.episodes import create_episode, finish_episode, get_episode
 from mc_agent.memory.facts import upsert_fact
@@ -46,6 +55,7 @@ from mc_agent.memory.signature import (
     normalize_approach,
     normalize_goal,
 )
+from mc_agent.omniroute_client import OmniRouteCallFailed
 
 log = logging.getLogger("mc_agent.director")
 
@@ -62,6 +72,19 @@ _VALUABLE_BLOCK_MARKERS = ("_ore", "_log", "ancient_debris")
 # before this check — preemption is an observation, not a failure.
 _SUCCESS_FLAGS = {"move_to": "arrived", "mine": "mined", "place": "placed",
                   "craft": "crafted", "eat": "ate"}
+
+
+# Exception types that mean "the infrastructure is sick", not "this approach
+# to the goal failed" (spec section 6): leaf process/transport trouble, the
+# leaf reporting bot_not_spawned/disconnected (LeafError), and the OmniRoute
+# gateway being unreachable. These must never write failure-index rows -- the
+# hard-block guarantee depends on that index containing only real game
+# failures.
+_INFRA_EXCEPTIONS = (LeafError, LeafTimeoutError, OmniRouteCallFailed)
+
+
+def _is_infra_exception(exc: BaseException) -> bool:
+    return isinstance(exc, _INFRA_EXCEPTIONS)
 
 
 def _event_to_note(event) -> dict:
@@ -106,7 +129,9 @@ class Director:
                  max_iterations: int | None = None,
                  max_consecutive_failures: int | None = None,
                  max_blocked_attempts: int | None = None,
-                 max_repeated_actions: int | None = None):
+                 max_repeated_actions: int | None = None,
+                 spawn_grace: float | None = None,
+                 spawn_poll: float | None = None):
         self._leaf = leaf_client
         self._conn = conn
         self._omniroute = omniroute
@@ -124,6 +149,8 @@ class Director:
             max_consecutive_failures or config.DIRECTOR_MAX_CONSECUTIVE_FAILURES)
         self._max_blocked_attempts = max_blocked_attempts or config.DIRECTOR_MAX_BLOCKED_ATTEMPTS
         self._max_repeated_actions = max_repeated_actions or config.DIRECTOR_MAX_REPEATED_ACTIONS
+        self._spawn_grace = spawn_grace if spawn_grace is not None else config.DIRECTOR_SPAWN_GRACE
+        self._spawn_poll = spawn_poll if spawn_poll is not None else config.DIRECTOR_SPAWN_POLL
 
     # ------------------------------------------------------------------
     # Signatures — always through the persistent cache (conn) so they are
@@ -151,6 +178,7 @@ class Director:
                 return {"goal_id": None, "accepted": False,
                         "reason": f"approach '{approach_sig}' is hard-blocked for goal '{goal_sig}'"}
 
+        preempted = False
         with self._lock:
             active = self._goals.get(self._active_goal_id) if self._active_goal_id else None
             if active is not None and not active.finished:
@@ -165,7 +193,8 @@ class Director:
                 # priority='urgent' is honored by preempting the active goal:
                 # one bot, one body — "urgent" can only mean "instead of what
                 # you are doing now".
-                self._do_stop(active, reason=f"preempted by urgent goal: {goal}")
+                self._do_stop_locked(active, reason=f"preempted by urgent goal: {goal}")
+                preempted = True
 
             goal_id = str(uuid.uuid4())
             with self._db_lock:
@@ -178,6 +207,10 @@ class Director:
                 name=f"director-goal-{goal_id[:8]}",
             )
             rt.thread.start()
+        if preempted:
+            # Outside the lock: unblock the preempted goal's in-flight
+            # primitive without stalling status polls behind the round-trip.
+            self._abort_leaf()
         return {"goal_id": goal_id, "accepted": True}
 
     def get_status(self, goal_id: str | None = None) -> dict:
@@ -232,7 +265,11 @@ class Director:
             if rt.finished:
                 return {"stopped": False,
                         "reason": f"goal '{goal_id}' already finished ({rt.state})"}
-            self._do_stop(rt, reason=reason or "stopped via MCP")
+            self._do_stop_locked(rt, reason=reason or "stopped via MCP")
+        # Outside the lock (review issue 8): the abort is a synchronous leaf
+        # round-trip; holding Director._lock across it blocked get_status and
+        # reflex bookkeeping for up to 5s on a sick leaf.
+        self._abort_leaf()
         return {"stopped": True}
 
     def wait(self, goal_id: str, timeout: float | None = None) -> None:
@@ -296,10 +333,24 @@ class Director:
                          cause=f"internal error: {exc}")
 
     def _run_loop(self, rt: _GoalRuntime) -> None:
+        # Spawn grace (spec section 6, review issue 2): the leaf may be up
+        # while the bot is still logging in / loading chunks. Wait for one
+        # successful world-state read before the first planning iteration --
+        # WITHOUT burning the failure budget -- so a goal issued seconds after
+        # startup does not instantly write a junk failure row for a goal that
+        # never ran.
+        if not self._wait_for_spawn(rt):
+            return
+
         memory_context = self._safe_memory_search(rt.goal)
         advisory, hard_blocked = self._load_blockers(rt.goal_sig)
 
+        # Two separate budgets (spec section 6): game failures (unparseable
+        # plans, honest in-game non-success) feed the failure index via
+        # _fail(); infra failures (leaf/server/gateway sick) stop planning via
+        # _infra_abort() WITHOUT marking the goal failed.
         consecutive_failures = 0
+        consecutive_infra = 0
         blocked_attempts = 0
         repeat_count = 0
         last_action_key = None
@@ -319,28 +370,36 @@ class Director:
 
             if observation is None:
                 # No world state, no point asking the LLM to plan against
-                # nothing. Same path as a detected threat (spec section 6):
-                # count it, don't blind-retry forever.
-                consecutive_failures += 1
-                if consecutive_failures >= self._max_consecutive_failures:
-                    self._fail(rt, "world state unavailable "
-                                   f"{consecutive_failures} times in a row")
+                # nothing. This is the leaf/server being sick -- an infra
+                # condition, never a failure of the goal's approach.
+                consecutive_infra += 1
+                if consecutive_infra >= self._max_consecutive_failures:
+                    self._infra_abort(rt, "world state unavailable "
+                                          f"{consecutive_infra} times in a row")
                     return
                 time.sleep(0.1)
                 continue
 
-            action = self._plan_one_step(rt, observation, notes, memory_context,
-                                         advisory, hard_blocked)
+            action, plan_infra = self._plan_one_step(rt, observation, notes,
+                                                     memory_context,
+                                                     advisory, hard_blocked)
             memory_context = None  # heavyweight context only on the first prompt
             if rt.stop_event.is_set() or rt.finished:
                 self._finish(rt, outcome="aborted", state="aborted", cause="stopped")
                 return
             if action is None:
-                consecutive_failures += 1
-                if consecutive_failures >= self._max_consecutive_failures:
-                    self._fail(rt, f"planner output unusable {consecutive_failures} "
-                                   "times in a row (after re-prompts)")
-                    return
+                if plan_infra:
+                    consecutive_infra += 1
+                    if consecutive_infra >= self._max_consecutive_failures:
+                        self._infra_abort(rt, "LLM gateway unavailable "
+                                              f"{consecutive_infra} times in a row")
+                        return
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= self._max_consecutive_failures:
+                        self._fail(rt, f"planner output unusable {consecutive_failures} "
+                                       "times in a row (after re-prompts)")
+                        return
                 continue
 
             # No-progress guard: the same exact proposal over and over.
@@ -372,12 +431,19 @@ class Director:
                 self._finish_done(rt, action)
                 return
 
-            result, step_failed = self._execute(rt, action)
+            result, step_failed, step_infra = self._execute(rt, action)
             rt.steps.append({"action": action.name, "params": action.params,
                              "result": result})
             del rt.steps[:-20]
 
-            if step_failed:
+            if step_infra:
+                consecutive_infra += 1
+                if consecutive_infra >= self._max_consecutive_failures:
+                    self._infra_abort(rt, f"leaf call '{action.name}' hit infra errors "
+                                          f"{consecutive_infra} times in a row")
+                    return
+            elif step_failed:
+                consecutive_infra = 0
                 consecutive_failures += 1
                 if consecutive_failures >= self._max_consecutive_failures:
                     self._fail(rt, f"step '{action.name}' failed {consecutive_failures} "
@@ -385,6 +451,7 @@ class Director:
                     return
             else:
                 consecutive_failures = 0
+                consecutive_infra = 0
                 self._record_facts_from_step(action, result)
 
         self._fail(rt, f"iteration ceiling reached ({self._max_iterations}) without 'done'")
@@ -392,6 +459,35 @@ class Director:
     # ------------------------------------------------------------------
     # Loop pieces
     # ------------------------------------------------------------------
+    def _wait_for_spawn(self, rt: _GoalRuntime) -> bool:
+        """Poll get_world_state until the bot is really in-world, bounded by
+        the spawn grace period. Returns True when ready; False when it
+        finished the goal itself (grace expired -> infra abort, or stopped).
+        Nothing here touches the failure budget or the failure index."""
+        deadline = time.monotonic() + self._spawn_grace
+        rt.current_step = "waiting for bot to spawn"
+        last_error: Exception | None = None
+        while True:
+            if rt.stop_event.is_set() or rt.finished:
+                self._finish(rt, outcome="aborted", state="aborted", cause="stopped")
+                return False
+            try:
+                world = self._leaf.call("get_world_state", {},
+                                        timeout=config.WORLD_STATE_TIMEOUT)
+                if isinstance(world, dict):
+                    rt.last_observation = world
+                    return True
+                last_error = None
+            except Exception as exc:  # noqa: BLE001 -- every flavor of "not ready yet"
+                last_error = exc
+            if time.monotonic() >= deadline:
+                self._infra_abort(
+                    rt,
+                    f"bot not spawned within the {self._spawn_grace:.0f}s grace "
+                    f"period (last error: {last_error})")
+                return False
+            time.sleep(self._spawn_poll)
+
     def _observe(self, rt: _GoalRuntime) -> dict | None:
         try:
             world = self._leaf.call("get_world_state", {},
@@ -415,8 +511,11 @@ class Director:
     def _plan_one_step(self, rt, observation, notes, memory_context,
                        advisory, hard_blocked):
         """One LLM planning turn: ask, parse, and on unparseable output retry
-        once with a stricter re-prompt. Returns a validated Action or None
-        (the step failed honestly). Never returns a half-understood action."""
+        once with a stricter re-prompt. Returns (action, infra_failure):
+        a validated Action and False on success; (None, True) when the
+        gateway itself failed (infra -- must not feed the failure index);
+        (None, False) when the model answered but unusably (a real planning
+        failure). Never returns a half-understood action."""
         messages = planner.build_planning_messages(
             goal=rt.goal,
             observation=observation,
@@ -430,10 +529,10 @@ class Director:
             content = self._omniroute.chat(messages)
         except Exception as exc:
             log.warning("goal %s: planning call failed: %s", rt.goal_id, exc)
-            return None
+            return None, _is_infra_exception(exc)
 
         try:
-            return planner.parse_action(content)
+            return planner.parse_action(content), False
         except planner.ActionParseError as first_error:
             log.info("goal %s: unparseable planner output (%s); re-prompting once",
                      rt.goal_id, first_error)
@@ -442,10 +541,10 @@ class Director:
             messages, bad_output=content if isinstance(content, str) else repr(content))
         try:
             content = self._omniroute.chat(reprompt)
-            return planner.parse_action(content)
+            return planner.parse_action(content), False
         except Exception as exc:  # noqa: BLE001 — ActionParseError or a failed retry call
             log.warning("goal %s: re-prompt also unusable: %s", rt.goal_id, exc)
-            return None
+            return None, _is_infra_exception(exc)
 
     def _safe_approach_sig(self, rt: _GoalRuntime, approach: str | None) -> str | None:
         if not approach:
@@ -458,7 +557,11 @@ class Director:
             log.warning("goal %s: could not normalize approach %r", rt.goal_id, approach)
             return None
 
-    def _execute(self, rt: _GoalRuntime, action) -> tuple[dict | None, bool]:
+    def _execute(self, rt: _GoalRuntime, action) -> tuple[dict | None, bool, bool]:
+        """Run one primitive. Returns (result, step_failed, infra): an
+        exception from the transport/leaf/gateway is an INFRA failure (spec
+        section 6 -- stop planning, don't mark the goal failed); an honest
+        in-game non-success (arrived/mined/... false) is a GAME failure."""
         rt.state = "acting"
         rt.current_step = f"{action.name}({json.dumps(action.params, sort_keys=True)})"
         try:
@@ -466,17 +569,17 @@ class Director:
                                      timeout=config.LEAF_ACTION_TIMEOUT)
         except Exception as exc:
             log.warning("goal %s: leaf call %s failed: %s", rt.goal_id, action.name, exc)
-            return {"error": str(exc)}, True
+            return {"error": str(exc)}, True, _is_infra_exception(exc)
 
         if not isinstance(result, dict):
-            return {"result": result}, False
+            return {"result": result}, False, False
         if result.get("aborted"):
             # Preemption (reflex seized control, or stop) is an observation
             # for the next planning tick, never a step failure.
-            return result, False
+            return result, False, False
         flag = _SUCCESS_FLAGS.get(action.name)
         failed = flag is not None and not result.get(flag)
-        return result, failed
+        return result, failed, False
 
     # ------------------------------------------------------------------
     # Memory writes
@@ -541,10 +644,13 @@ class Director:
         except Exception:  # noqa: BLE001
             log.warning("abort call to leaf failed", exc_info=True)
 
-    def _do_stop(self, rt: _GoalRuntime, reason: str) -> None:
+    def _do_stop_locked(self, rt: _GoalRuntime, reason: str) -> None:
+        """Bookkeeping half of a stop; runs under self._lock. The leaf abort
+        (a synchronous round-trip, up to 5s on a sick leaf) is deliberately
+        NOT here -- callers issue it after releasing the lock so get_status
+        and reflex bookkeeping are never blocked behind it."""
         rt.stop_event.set()
         self._finish(rt, outcome="aborted", state="aborted", cause=reason)
-        self._abort_leaf()
 
     def _finish_done(self, rt: _GoalRuntime, action) -> None:
         success = bool(action.params.get("success", True))
@@ -562,6 +668,15 @@ class Director:
                 evidence={"steps": rt.steps[-5:]},
             )
         self._finish(rt, outcome="failure", state="done", cause=summary)
+
+    def _infra_abort(self, rt: _GoalRuntime, cause: str) -> None:
+        """Infra went away (spec section 6): stop planning, finish the
+        episode `aborted` with an infra cause, and write NOTHING to the
+        failure index -- the goal's approach did not fail, the server or
+        gateway did. Visible via get_status as 'blocked', same as other
+        can't-proceed terminations."""
+        log.warning("goal %s: stopping on infra failure: %s", rt.goal_id, cause)
+        self._finish(rt, outcome="aborted", state="blocked", cause=f"infra: {cause}")
 
     def _fail(self, rt: _GoalRuntime, cause: str) -> None:
         """A guard tripped: episode is a failure, visible via get_status as

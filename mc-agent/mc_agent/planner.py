@@ -24,6 +24,7 @@ fails the step honestly.
 """
 
 import json
+import math
 from dataclasses import dataclass, field
 
 # Param schemas for every action the model may name. Types are the *semantic*
@@ -107,13 +108,25 @@ def _coerce(action_name: str, param: str, expected: str, value):
     """
     where = f"{action_name}.{param}"
     if expected == _NUM:
+        # Non-finite values are rejected outright: Python's json parses NaN /
+        # Infinity (and float("1e999") overflows to inf via the string path),
+        # but Node's JSON.parse rejects them -- one reaching the wire would
+        # wedge the leaf call for its full timeout. There is also no sane
+        # meaning for a NaN coordinate.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if not math.isfinite(value):
+                raise ActionParseError(f"param '{where}' must be a finite number, got {value!r}")
             return value
         if isinstance(value, str):
             try:
-                return float(value)
+                coerced = float(value)
             except ValueError:
-                pass
+                coerced = None
+            if coerced is not None:
+                if not math.isfinite(coerced):
+                    raise ActionParseError(
+                        f"param '{where}' must be a finite number, got {value!r}")
+                return coerced
         raise ActionParseError(f"param '{where}' must be a number, got {value!r}")
     if expected == _INT:
         if isinstance(value, int) and not isinstance(value, bool):

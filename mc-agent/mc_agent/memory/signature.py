@@ -34,6 +34,9 @@ class SlugNormalizationError(RuntimeError):
 _client_caches: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 _TRAILING_PUNCT = ".,!?;:"
+# The slug prompt demands "no more than 5 words"; any candidate canonicalizing
+# to more than this is prose that happened to dodge the punctuation filter.
+_MAX_SLUG_WORDS = 5
 # A line/token is "slug-shaped" when it contains nothing but word characters,
 # whitespace, and hyphens — i.e. it reads as an answer, not as prose
 # (prose carries commas/colons/apostrophes mid-line).
@@ -51,47 +54,69 @@ def _slugify(text: str) -> str:
 def _extract_slug(raw: str) -> str:
     """Pull the slug out of a possibly-noisy LLM response.
 
-    Extraction rule (models — especially cheap fast-tier ones — routinely
-    disobey "respond with only the slug" by prepending a preamble, so the
-    answer is almost always the *last* slug-looking thing in the response):
+    Cheap fast-tier models routinely disobey "respond with only the slug" in
+    BOTH directions: preambles ("Sure, the slug is:") and postambles ("Hope
+    that helps!"). The old rules traded one for the other. Extraction now
+    works on *candidates* with two hard filters plus a preference order:
 
     1. Drop markdown fence lines (```), strip surrounding backticks and
        trailing sentence punctuation from each line.
-    2. Take the LAST line that is slug-shaped (only word chars / spaces /
-       hyphens — a preamble like "Sure, the slug is:" disqualifies itself
-       via its commas and colon) and canonicalize it.
-    3. If no whole line qualifies, look for a "label: answer" shape: take
+    2. A line is a CANDIDATE only if it is slug-shaped (only word chars /
+       spaces / hyphens -- prose disqualifies itself via commas, colons,
+       apostrophes) AND canonicalizes to no more than _MAX_SLUG_WORDS words
+       (the prompt demands <= 5; a longer line is prose, not an answer).
+    3. Among candidates, prefer (in order):
+         a. the LAST one containing an underscore or hyphen -- the prompt
+            demands snake_case, so a real answer self-identifies, while a
+            postamble like "Hope that helps" never does;
+         b. the LAST single-word candidate (a one-word slug has no
+            underscore to self-identify with);
+         c. the LAST candidate of any kind (e.g. a model answering
+            "get wood" with spaces).
+    4. If no whole line qualifies, look for a "label: answer" shape: take
        whatever follows the LAST colon (e.g. "The slug is: get_wood.") if
-       it is slug-shaped.
-    4. Failing that, take the last whitespace token that contains an
-       underscore (the prompt demands snake_case, so an embedded answer
-       like "get_wood" self-identifies). Deliberately NOT any bare word:
-       prose ("I can't help with that request.") almost always ends in a
-       clean word, and promoting one to a signature would be exactly the
-       silent instability this function exists to prevent.
-    5. Otherwise return "" — the caller raises SlugNormalizationError.
+       it is slug-shaped and within the word cap.
+    5. Failing that, take the last whitespace token that contains an
+       underscore. Deliberately NOT any bare word: prose almost always ends
+       in a clean word, and promoting one to a signature would be exactly
+       the silent instability this function exists to prevent.
+    6. Otherwise return "" -- the caller raises SlugNormalizationError.
     """
-    cleaned_lines = []
+    candidates: list[tuple[str, str]] = []  # (cleaned line, canonical slug)
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("```"):
             continue
-        cleaned_lines.append(stripped.strip("`").strip().rstrip(_TRAILING_PUNCT).strip())
+        cleaned = stripped.strip("`").strip().rstrip(_TRAILING_PUNCT).strip()
+        if not cleaned or not _SLUG_LINE_RE.match(cleaned):
+            continue
+        slug = _slugify(cleaned)
+        if slug and len(slug.split("_")) <= _MAX_SLUG_WORDS:
+            candidates.append((cleaned, slug))
 
-    for line in reversed(cleaned_lines):
-        if line and _SLUG_LINE_RE.match(line):
-            return _slugify(line)
+    for cleaned, slug in reversed(candidates):
+        if "_" in cleaned or "-" in cleaned:
+            return slug
+    for cleaned, slug in reversed(candidates):
+        if len(slug.split("_")) == 1:
+            return slug
+    if candidates:
+        return candidates[-1][1]
 
     flat = raw.replace("```", " ").replace("`", " ")
     if ":" in flat:
         after_colon = flat.rsplit(":", 1)[1].strip().rstrip(_TRAILING_PUNCT).strip()
         if after_colon and _SLUG_LINE_RE.match(after_colon):
-            return _slugify(after_colon)
+            slug = _slugify(after_colon)
+            if slug and len(slug.split("_")) <= _MAX_SLUG_WORDS:
+                return slug
 
     for token in reversed(flat.split()):
         token = token.rstrip(_TRAILING_PUNCT)
         if token and "_" in token and _SLUG_TOKEN_RE.match(token):
-            return _slugify(token)
+            slug = _slugify(token)
+            if slug and len(slug.split("_")) <= _MAX_SLUG_WORDS:
+                return slug
 
     return ""
 

@@ -347,3 +347,15 @@ def test_query_memory_with_no_matches_returns_empty_lists(tmp_path):
     director = _director(tmp_path)
     result = mcp_server.query_memory(director, question="zzz unmatched nonsense")
     assert result == {"facts": [], "episodes": []}
+
+
+def test_stop_schema_describes_the_actual_default_behavior():
+    """Review issue 8 (docs): director.stop(None) stops the ACTIVE goal; the
+    schema used to say "omit to stop nothing", which would teach Hermes the
+    opposite of what the tool does."""
+    from mc_agent.mcp_server import _TOOL_DEFINITIONS
+
+    stop_tool = next(t for t in _TOOL_DEFINITIONS if t.name == "stop")
+    description = stop_tool.input_schema["properties"]["goal_id"]["description"]
+    assert "active" in description.lower()
+    assert "stop nothing" not in description.lower()

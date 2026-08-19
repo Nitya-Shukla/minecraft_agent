@@ -78,3 +78,38 @@ def test_reflex_runner_exposes_no_stop_to_wire_into_mcp():
     tool. Guard the API surface so nobody can wire a stop by accident."""
     assert not hasattr(ReflexRunner, "stop")
     assert not hasattr(ReflexRunner, "close")
+
+
+def test_main_latches_leaf_shutdown_with_close(monkeypatch):
+    """Review issue 8: main()'s finally used to call leaf.stop(), which raced
+    the unstoppable reflex thread -- its next tick respawned Node just before
+    process exit, orphaning a ghost player. main() must use leaf.close(),
+    which stops AND latches so any late reflex call is refused."""
+    calls = []
+
+    class FakeLeaf:
+        def close(self):
+            calls.append("close")
+
+        def stop(self):  # pragma: no cover - must NOT be the shutdown path
+            calls.append("stop")
+
+    monkeypatch.setattr(entrypoint, "build_director",
+                        lambda: (object(), FakeLeaf(), object()))
+    monkeypatch.setattr(entrypoint, "build_server", lambda director: object())
+
+    async def fake_serve(server):
+        return None
+
+    monkeypatch.setattr(entrypoint, "_serve", fake_serve)
+
+    entrypoint.main()
+
+    assert "close" in calls, "main() must latch shutdown via leaf.close()"
+    assert "stop" not in calls
+
+
+def test_leaf_client_close_exists_and_latches():
+    """The latch itself is tested in test_leaf_client.py; here we only guard
+    that the real LeafClient still exposes it (main() depends on it)."""
+    assert callable(getattr(LeafClient, "close", None))
