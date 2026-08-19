@@ -3,12 +3,44 @@ import pathfinderPkg from 'mineflayer-pathfinder'
 import { Vec3 } from 'vec3'
 const { goals } = pathfinderPkg
 
+// How far below the bot's feet to look for solid ground before giving up.
+const GROUND_SCAN_MAX = 8
+// Radius (blocks) within which entities/hostiles are reported.
+const NEARBY_RADIUS = 16
+
+// Distance (in blocks of empty space) from the bot's feet down to the top of
+// the first solid block, or null if nothing solid is within GROUND_SCAN_MAX
+// blocks (which includes standing over an unloaded chunk, where blockAt()
+// returns null). ~0 when standing on the ground. Raw fact only -- Python
+// decides what "falling with nothing below" means (spec section 4).
+function distanceToGroundBelow(bot, pos) {
+  const fx = Math.floor(pos.x)
+  const fz = Math.floor(pos.z)
+  const feetY = Math.floor(pos.y)
+  for (let i = 1; i <= GROUND_SCAN_MAX; i++) {
+    const block = bot.blockAt(new Vec3(fx, feetY - i, fz))
+    if (block && block.boundingBox === 'block') {
+      return pos.y - (feetY - i + 1)
+    }
+  }
+  return null
+}
+
 export function get_world_state(bot) {
   const pos = bot.entity.position
   return {
     position: { x: pos.x, y: pos.y, z: pos.z },
     health: bot.health,
     food: bot.food,
+    // Air/oxygen, 0-20. mineflayer leaves bot.oxygenLevel undefined until the
+    // server first reports it (breath packet / entity metadata); undefined
+    // would be dropped from the JSON envelope, so report vanilla full air.
+    air: typeof bot.oxygenLevel === 'number' ? bot.oxygenLevel : 20,
+    // Raw physics facts for the Reflex fall trigger; the leaf computes no
+    // "is falling" decision (spec section 2: no decisions in the leaf).
+    is_on_ground: bot.entity.onGround === true,
+    velocity_y: bot.entity.velocity ? bot.entity.velocity.y : 0,
+    distance_to_ground_below: distanceToGroundBelow(bot, pos),
     inventory: bot.inventory.items().map((i) => ({ name: i.name, count: i.count })),
     // An entity can transiently exist in bot.entities without a `position`
     // (spawn packets are processed before the position packet that follows
@@ -17,14 +49,71 @@ export function get_world_state(bot) {
     // perception source for both Director and Reflex, that single bad entity
     // would take down the whole get_world_state call. Filter first, then map.
     nearby_entities: Object.values(bot.entities)
-      .filter((e) => e !== bot.entity && e.position && e.position.distanceTo(pos) < 16)
+      .filter((e) => e !== bot.entity && e.position && e.position.distanceTo(pos) < NEARBY_RADIUS)
       .map((e) => ({ type: e.type, name: e.name, distance: e.position.distanceTo(pos) })),
+    // Hostile mobs only, nearest first, with full positions so Reflex can
+    // flee AWAY from a threat rather than in a random direction. `kind` is
+    // minecraft-data's category ('Hostile mobs' for 1.21.4 hostiles), set by
+    // mineflayer's entities plugin. The same missing-`position` guard as
+    // nearby_entities applies (see comment above).
+    //
+    // No line-of-sight field: the pinned mineflayer (4.x) exposes
+    // bot.canSeeBlock() for BLOCKS only -- there is no reliable built-in
+    // entity line-of-sight check, and hand-rolling one from world.raycast()
+    // means inventing eye-height/hitbox assumptions. Rather than ship a fake
+    // boolean the Reflex layer would wrongly trust, the field is omitted;
+    // Python should treat LoS as unknown/true for close hostiles.
+    nearby_hostiles: Object.values(bot.entities)
+      .filter(
+        (e) =>
+          e !== bot.entity &&
+          e.kind === 'Hostile mobs' &&
+          e.position &&
+          e.position.distanceTo(pos) < NEARBY_RADIUS
+      )
+      .map((e) => ({
+        name: e.name,
+        position: { x: e.position.x, y: e.position.y, z: e.position.z },
+        distance: e.position.distanceTo(pos),
+      }))
+      .sort((a, b) => a.distance - b.distance),
   }
+}
+
+// Cancel whatever the bot is currently doing. This is the Reflex preemption
+// hook (spec section 4: "Reflex can seize control mid-primitive at any
+// tick"): clearing the pathfinder goal makes an in-flight move_to's goto()
+// reject with GoalChanged (which move_to converts into an honest
+// {arrived: false, aborted: true}), and stopDigging() cancels an in-flight
+// bot.dig() (which mine() converts into {mined: false, aborted: true}).
+// Safe to call when nothing is in progress: setGoal(null) on an idle
+// pathfinder is a no-op and mineflayer's stopDigging() returns early when
+// there is no dig target.
+export async function abort(bot, _params) {
+  const was_active = !!(bot.pathfinder && bot.pathfinder.goal) || !!bot.targetDigBlock
+  if (bot.pathfinder) bot.pathfinder.setGoal(null)
+  if (typeof bot.stopDigging === 'function') bot.stopDigging()
+  return { aborted: true, was_active }
 }
 
 export async function move_to(bot, { x, y, z }) {
   const goal = new goals.GoalNear(x, y, z, 1)
-  await bot.pathfinder.goto(goal)
+  let aborted = false
+  try {
+    await bot.pathfinder.goto(goal)
+  } catch (err) {
+    // An external abort (the `abort` primitive calling setGoal(null), or a
+    // pathfinder.stop()) makes goto() reject with GoalChanged/PathStopped.
+    // That is Reflex seizing control, not a pathfinding failure -- resolve
+    // promptly and honestly instead of surfacing an error or hanging until
+    // the Python side's own call timeout. Genuine pathfinder errors
+    // (NoPath/Timeout) still propagate as errors.
+    if (err.name === 'GoalChanged' || err.name === 'PathStopped') {
+      aborted = true
+    } else {
+      throw err
+    }
+  }
   const pos = bot.entity.position
   // mineflayer-pathfinder's goto() RESOLVES (does not reject) when no path
   // exists: astar.js's best-node tracking never improves past the start
@@ -36,8 +125,8 @@ export async function move_to(bot, { x, y, z }) {
   // (GoalNear's own radius is 1; allow a little slack) before claiming
   // arrival.
   const distanceToGoal = pos.distanceTo(new Vec3(x, y, z))
-  const arrived = distanceToGoal <= 2
-  return { arrived, position: { x: pos.x, y: pos.y, z: pos.z } }
+  const arrived = !aborted && distanceToGoal <= 2
+  return { arrived, position: { x: pos.x, y: pos.y, z: pos.z }, aborted }
 }
 export async function mine(bot, { x, y, z }) {
   const block = bot.blockAt(new Vec3(x, y, z))
@@ -45,7 +134,18 @@ export async function mine(bot, { x, y, z }) {
     return { mined: false, block: block ? block.name : 'air' }
   }
   const originalName = block.name
-  await bot.dig(block)
+  try {
+    await bot.dig(block)
+  } catch (err) {
+    // bot.stopDigging() (the `abort` primitive, i.e. Reflex preemption)
+    // cancels an in-flight dig with exactly this error. Resolve honestly
+    // rather than reporting it as an RPC error; any other dig failure is
+    // still a real error and propagates.
+    if (err.message === 'Digging aborted') {
+      return { mined: false, block: originalName, aborted: true }
+    }
+    throw err
+  }
   // Same class of dishonesty move_to had (see the comment there): bot.dig()'s
   // promise resolving does not mean the SERVER accepted the break. mineflayer
   // updates its own client-side world model optimistically, so an out-of-range,
@@ -54,7 +154,7 @@ export async function mine(bot, { x, y, z }) {
   // it actually changed (to air, or to whatever replaced it).
   const after = bot.blockAt(new Vec3(x, y, z))
   const mined = !after || after.name === 'air' || after.name !== originalName
-  return { mined, block: originalName }
+  return { mined, block: originalName, aborted: false }
 }
 export async function place(bot, { x, y, z, item }) {
   const held = bot.inventory.items().find((i) => i.name === item)

@@ -20,7 +20,7 @@ function callLeaf(proc, id, method, params) {
   })
 }
 
-test('get_world_state returns position and health', async () => {
+test('get_world_state returns position, health and the reflex-facing fields', async () => {
   const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
   await new Promise((r) => setTimeout(r, 8000)) // wait for bot to spawn in-world
 
@@ -29,6 +29,82 @@ test('get_world_state returns position and health', async () => {
   assert.ok(typeof res.result.health === 'number')
   assert.ok(typeof res.result.food === 'number')
   assert.ok(Array.isArray(res.result.inventory))
+
+  // Reflex trigger inputs (spec section 4). Raw facts only.
+  assert.ok(typeof res.result.air === 'number')
+  assert.ok(res.result.air >= 0 && res.result.air <= 20)
+  assert.ok(typeof res.result.is_on_ground === 'boolean')
+  assert.ok(typeof res.result.velocity_y === 'number')
+  assert.ok(Array.isArray(res.result.nearby_hostiles))
+  // A freshly spawned bot is standing on something: distance to ground must
+  // be a small number, not the nothing-within-8-blocks sentinel (null).
+  assert.ok(typeof res.result.distance_to_ground_below === 'number')
+  assert.ok(
+    res.result.distance_to_ground_below < 1,
+    `expected a grounded bot, got distance_to_ground_below=${res.result.distance_to_ground_below}`
+  )
+
+  proc.kill()
+})
+
+test('abort is safe to call when nothing is in progress', async () => {
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const res = await callLeaf(proc, 1, 'abort', {})
+  assert.deepStrictEqual(res.result, { aborted: true, was_active: false })
+
+  // The bot is still fully functional afterwards.
+  const state = await callLeaf(proc, 2, 'get_world_state', {})
+  assert.ok(state.result.position)
+
+  proc.kill()
+})
+
+test('abort preempts an in-flight move_to, which resolves promptly and honestly', async () => {
+  // THE reflex-preemption scenario (spec section 4: "Reflex can seize control
+  // mid-primitive at any tick"). This exercises two things end to end over
+  // real stdio: (1) requests are handled concurrently, so the abort is
+  // processed while move_to is still in flight rather than queueing behind
+  // it; (2) the aborted move_to resolves quickly with arrived:false /
+  // aborted:true instead of erroring or hanging until its own timeout.
+  const proc = spawn('node', ['index.mjs'], { cwd: import.meta.dirname + '/..' })
+  await new Promise((r) => setTimeout(r, 8000))
+
+  const before = await callLeaf(proc, 1, 'get_world_state', {})
+  const startPos = before.result.position
+  // Far enough that walking there takes many seconds.
+  const target = { x: startPos.x + 60, y: startPos.y, z: startPos.z + 60 }
+
+  const moveStarted = Date.now()
+  const movePromise = callLeaf(proc, 2, 'move_to', target)
+
+  // Let the walk get going, then abort mid-flight.
+  await new Promise((r) => setTimeout(r, 2000))
+  const abortRes = await callLeaf(proc, 3, 'abort', {})
+  assert.strictEqual(abortRes.result.aborted, true)
+  assert.strictEqual(
+    abortRes.result.was_active,
+    true,
+    'expected abort to find an active pathfinder goal mid-move_to'
+  )
+
+  const moveRes = await movePromise
+  const elapsed = Date.now() - moveStarted
+  assert.ok(!moveRes.error, `aborted move_to must resolve, not error: ${moveRes.error}`)
+  assert.strictEqual(moveRes.result.arrived, false)
+  assert.strictEqual(moveRes.result.aborted, true)
+  // "Promptly": it resolved because of the abort at ~2s, nowhere near the
+  // time a 60,60 walk (or a client-side timeout) would take.
+  assert.ok(elapsed < 6000, `aborted move_to took ${elapsed}ms to resolve`)
+
+  // After the abort the bot accepts new movement (Reflex issuing its own).
+  const back = await callLeaf(proc, 4, 'move_to', {
+    x: startPos.x,
+    y: startPos.y,
+    z: startPos.z,
+  })
+  assert.ok(!back.error)
 
   proc.kill()
 })
