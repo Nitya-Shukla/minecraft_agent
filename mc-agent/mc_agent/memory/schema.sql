@@ -1,3 +1,7 @@
+-- Frozen v1 baseline schema. Do NOT add or change tables here: schema
+-- changes go in _MIGRATIONS in db.py with a SCHEMA_VERSION bump, so a
+-- database's shape is fully determined by its PRAGMA user_version.
+
 CREATE TABLE IF NOT EXISTS episodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     goal TEXT NOT NULL,

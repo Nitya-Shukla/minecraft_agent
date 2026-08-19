@@ -75,3 +75,109 @@ def test_explain_failure_reports_hard_blocked_flag(tmp_path):
     assert summary["hard_blocked"] is True
     assert summary["times_seen"] == HARD_BLOCK_THRESHOLD
     assert "died to lava" in summary["causes"]
+
+
+# ---------------------------------------------------------------------------
+# Signature robustness against real (sloppy) models — see mc_agent/memory/
+# signature.py. These use scripted fakes, matching the FakeOmniRoute pattern
+# above: no live LLM is ever needed.
+# ---------------------------------------------------------------------------
+
+import pytest
+
+from mc_agent.memory.signature import SlugNormalizationError
+
+
+class ScriptedOmniRoute:
+    """Returns a fixed response regardless of input, counting calls."""
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = 0
+
+    def chat(self, messages, model="auto"):
+        self.calls += 1
+        return self.response
+
+
+def test_preamble_on_its_own_line_is_ignored():
+    client = ScriptedOmniRoute("Sure, the slug is:\nget_wood")
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_preamble_on_the_same_line_is_ignored():
+    client = ScriptedOmniRoute("The slug is: get_wood.")
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_markdown_fences_and_backticks_are_stripped():
+    fenced = ScriptedOmniRoute("```\nget_wood\n```")
+    inline = ScriptedOmniRoute("`get_wood`")
+    assert normalize_goal(fenced, "please get some wood") == "get_wood"
+    assert normalize_goal(inline, "please get some wood") == "get_wood"
+
+
+def test_case_hyphens_and_trailing_punctuation_are_normalized():
+    client = ScriptedOmniRoute("Get-Wood!\n")
+    assert normalize_goal(client, "please get some wood") == "get_wood"
+
+
+def test_none_content_raises_typed_error_not_attributeerror():
+    client = ScriptedOmniRoute(None)
+    with pytest.raises(SlugNormalizationError):
+        normalize_goal(client, "please get some wood")
+
+
+def test_empty_content_raises_typed_error():
+    client = ScriptedOmniRoute("   \n  ")
+    with pytest.raises(SlugNormalizationError):
+        normalize_goal(client, "please get some wood")
+
+
+def test_pure_prose_with_no_slug_raises_typed_error():
+    client = ScriptedOmniRoute("I'm sorry, I can't help with that request!?!")
+    with pytest.raises(SlugNormalizationError):
+        normalize_goal(client, "please get some wood")
+
+
+class FlakyOmniRoute:
+    """Simulates OmniRoute's model='auto' routing the same text to different
+    providers on different calls: every call returns a *different* slug."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, model="auto"):
+        self.calls += 1
+        return f"slug_variant_{self.calls}"
+
+
+def test_same_client_and_input_always_yield_one_signature_per_run():
+    client = FlakyOmniRoute()
+    first = normalize_goal(client, "get iron gear")
+    second = normalize_goal(client, "get iron gear")
+    assert first == second == "slug_variant_1"
+    assert client.calls == 1  # cached: the LLM is consulted once per input
+
+
+def test_cache_key_is_normalized_before_the_llm_call():
+    client = FlakyOmniRoute()
+    first = normalize_goal(client, "Get   Iron Gear")
+    second = normalize_goal(client, "get iron gear\n")
+    assert first == second
+    assert client.calls == 1
+
+
+def test_goal_and_approach_share_the_cache_for_identical_text():
+    client = FlakyOmniRoute()
+    assert normalize_goal(client, "get iron gear") == normalize_approach(client, "get iron gear")
+    assert client.calls == 1
+
+
+def test_conn_backed_cache_survives_across_clients(tmp_path):
+    conn = _conn(tmp_path)
+    first = normalize_goal(FlakyOmniRoute(), "get iron gear", conn=conn)
+    fresh_client = FlakyOmniRoute()  # a "new run": empty per-client cache
+    second = normalize_goal(fresh_client, "get iron gear", conn=conn)
+    assert first == second
+    assert fresh_client.calls == 0  # answered from the signature_cache table

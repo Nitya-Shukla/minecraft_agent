@@ -1,5 +1,7 @@
-# mc-agent/mc_agent/memory/signature.py
 import re
+import sqlite3
+import time
+import weakref
 
 _SLUG_PROMPT = (
     "Reduce the following to a short lowercase_snake_case slug identifying its "
@@ -8,30 +10,153 @@ _SLUG_PROMPT = (
 )
 
 
-def _clean_slug(raw: str) -> str:
-    """Defensively normalize an LLM's slug response into clean lowercase_snake_case.
+class SlugNormalizationError(RuntimeError):
+    """The LLM produced nothing a signature can be built from (None/empty
+    content, or pure prose with no slug-shaped token in it).
 
-    The hard-block mechanism depends on exact-string matching between signatures,
-    so we can't trust the LLM to always return exactly what the prompt asked for
-    (trailing punctuation, mixed case, a stray preamble line, etc). This collapses
-    any such noise down to a canonical slug.
+    This is raised instead of silently falling back to a locally-derived slug:
+    a local fallback would produce signatures on a *different* canonicalization
+    scheme than the LLM-derived ones, so semantically identical goals could
+    stop matching in the failure index without anyone noticing — the exact
+    silent breakage the signature exists to prevent. Raising is also
+    consistent with how gateway failure is already handled: OmniRouteCallFailed
+    propagates out of normalize_* today, and the MCP layer converts any
+    exception into a readable is_error result for Hermes to relay.
     """
-    stripped = raw.strip()
-    if not stripped:
-        return ""
-    first_line = stripped.splitlines()[0]
-    lowered = first_line.lower()
-    slug = re.sub(r"[\s\-]+", "_", lowered)
+
+
+# Per-client in-run memoization: one OmniRoute client instance exists per run
+# in production, so keying by client makes "one input -> one signature within
+# a run" hold even though FAST_MODEL='auto' may route the same text to
+# different providers on different calls. Keying by client (weakly, so we
+# never pin one alive) rather than module-globally also keeps independent
+# clients — e.g. separate test fakes — from contaminating each other.
+_client_caches: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+_TRAILING_PUNCT = ".,!?;:"
+# A line/token is "slug-shaped" when it contains nothing but word characters,
+# whitespace, and hyphens — i.e. it reads as an answer, not as prose
+# (prose carries commas/colons/apostrophes mid-line).
+_SLUG_LINE_RE = re.compile(r"^[A-Za-z0-9_\s\-]+$")
+_SLUG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
+
+
+def _slugify(text: str) -> str:
+    """Collapse an already slug-shaped fragment into canonical lowercase_snake_case."""
+    slug = re.sub(r"[\s\-]+", "_", text.lower())
     slug = re.sub(r"[^a-z0-9_]", "", slug)
-    slug = re.sub(r"_+", "_", slug).strip("_")
+    return re.sub(r"_+", "_", slug).strip("_")
+
+
+def _extract_slug(raw: str) -> str:
+    """Pull the slug out of a possibly-noisy LLM response.
+
+    Extraction rule (models — especially cheap fast-tier ones — routinely
+    disobey "respond with only the slug" by prepending a preamble, so the
+    answer is almost always the *last* slug-looking thing in the response):
+
+    1. Drop markdown fence lines (```), strip surrounding backticks and
+       trailing sentence punctuation from each line.
+    2. Take the LAST line that is slug-shaped (only word chars / spaces /
+       hyphens — a preamble like "Sure, the slug is:" disqualifies itself
+       via its commas and colon) and canonicalize it.
+    3. If no whole line qualifies, look for a "label: answer" shape: take
+       whatever follows the LAST colon (e.g. "The slug is: get_wood.") if
+       it is slug-shaped.
+    4. Failing that, take the last whitespace token that contains an
+       underscore (the prompt demands snake_case, so an embedded answer
+       like "get_wood" self-identifies). Deliberately NOT any bare word:
+       prose ("I can't help with that request.") almost always ends in a
+       clean word, and promoting one to a signature would be exactly the
+       silent instability this function exists to prevent.
+    5. Otherwise return "" — the caller raises SlugNormalizationError.
+    """
+    cleaned_lines = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        cleaned_lines.append(stripped.strip("`").strip().rstrip(_TRAILING_PUNCT).strip())
+
+    for line in reversed(cleaned_lines):
+        if line and _SLUG_LINE_RE.match(line):
+            return _slugify(line)
+
+    flat = raw.replace("```", " ").replace("`", " ")
+    if ":" in flat:
+        after_colon = flat.rsplit(":", 1)[1].strip().rstrip(_TRAILING_PUNCT).strip()
+        if after_colon and _SLUG_LINE_RE.match(after_colon):
+            return _slugify(after_colon)
+
+    for token in reversed(flat.split()):
+        token = token.rstrip(_TRAILING_PUNCT)
+        if token and "_" in token and _SLUG_TOKEN_RE.match(token):
+            return _slugify(token)
+
+    return ""
+
+
+def _cache_key(text: str) -> str:
+    """Canonicalize the *raw input* for cache lookup — before any LLM call —
+    so trivially-different spellings of the same text share one entry."""
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _cache_for(client) -> dict | None:
+    try:
+        return _client_caches.setdefault(client, {})
+    except TypeError:
+        # Client can't be weak-referenced or hashed (exotic mocks/proxies);
+        # skip in-run memoization rather than fail.
+        return None
+
+
+def _normalize(client, text: str, conn: sqlite3.Connection | None) -> str:
+    key = _cache_key(text)
+    if not key:
+        raise SlugNormalizationError("cannot build a signature from empty text")
+
+    cache = _cache_for(client)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    # Persistent cache (signature_cache table, created by run_migrations):
+    # makes one input map to one signature across runs, not just within one.
+    if conn is not None:
+        row = conn.execute(
+            "SELECT slug FROM signature_cache WHERE input=?", (key,)
+        ).fetchone()
+        if row is not None:
+            slug = row[0]
+            if cache is not None:
+                cache[key] = slug
+            return slug
+
+    raw = client.chat([{"role": "user", "content": _SLUG_PROMPT.format(text=text)}])
+    if not isinstance(raw, str) or not raw.strip():
+        raise SlugNormalizationError(
+            f"LLM returned no usable content for slug normalization: {raw!r}"
+        )
+    slug = _extract_slug(raw)
+    if not slug:
+        raise SlugNormalizationError(
+            f"could not extract a slug from LLM response: {raw!r}"
+        )
+
+    if cache is not None:
+        cache[key] = slug
+    if conn is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO signature_cache (input, slug, created_at) VALUES (?, ?, ?)",
+            (key, slug, time.time()),
+        )
+        conn.commit()
     return slug
 
 
-def normalize_goal(client, goal: str) -> str:
-    raw = client.chat([{"role": "user", "content": _SLUG_PROMPT.format(text=goal)}])
-    return _clean_slug(raw)
+def normalize_goal(client, goal: str, conn: sqlite3.Connection | None = None) -> str:
+    return _normalize(client, goal, conn)
 
 
-def normalize_approach(client, approach: str) -> str:
-    raw = client.chat([{"role": "user", "content": _SLUG_PROMPT.format(text=approach)}])
-    return _clean_slug(raw)
+def normalize_approach(client, approach: str, conn: sqlite3.Connection | None = None) -> str:
+    return _normalize(client, approach, conn)
