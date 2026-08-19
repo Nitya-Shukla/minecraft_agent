@@ -11,8 +11,17 @@ times is structurally blocked from being tried again.
 
 Design spec: [`docs/superpowers/specs/2026-08-18-mc-agent-design.md`](docs/superpowers/specs/2026-08-18-mc-agent-design.md).
 Implementation plan and build history:
-[`docs/superpowers/plans/2026-08-18-mc-agent-implementation.md`](docs/superpowers/plans/2026-08-18-mc-agent-implementation.md)
-and `.superpowers/sdd/2026-08-18-mc-agent-implementation/progress.md`.
+[`docs/superpowers/plans/2026-08-18-mc-agent-implementation.md`](docs/superpowers/plans/2026-08-18-mc-agent-implementation.md).
+
+## Status
+
+The supporting layers are implemented and tested: the Mineflayer leaf and its
+primitives, the MCP tool surface, the SQLite memory layer, and the reflex
+trigger logic. Two pieces are not yet wired end-to-end — the autonomous
+plan/act/observe loop that drives a goal to completion, and the perception
+fields most reflex triggers read — so today `set_goal` records a goal without
+driving it, and only the low-health and low-food reflexes see real data.
+[Known gaps](#known-gaps) below is the precise, current list.
 
 ## Layout
 
@@ -62,7 +71,8 @@ The base URL and model tier live in `mc-agent/mc_agent/config.py`
 cd mc-leaf && npm install
 ```
 
-`mineflayer-pathfinder` is pinned to git master, not npm — the published npm
+`mineflayer-pathfinder` is pinned to a specific git commit, not an npm
+release — the published npm
 build is years stale and does not work against 1.21.4.
 
 **4. Python deps** (once). The project uses `uv`:

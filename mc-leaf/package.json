@@ -5,7 +5,7 @@
   "main": "index.mjs",
   "dependencies": {
     "mineflayer": "^4.37.1",
-    "mineflayer-pathfinder": "github:PrismarineJS/mineflayer-pathfinder#master",
+    "mineflayer-pathfinder": "git+https://github.com/PrismarineJS/mineflayer-pathfinder.git#d1f4d7fdbebc452f390a9bc8b64e9d8ebfdb9f95",
     "vec3": "^0.2.0"
   }
 }
