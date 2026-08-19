@@ -12,7 +12,13 @@ from mcp.types import CallToolRequestParams, PaginatedRequestParams
 
 class FakeOmniRoute:
     def chat(self, messages, model="auto"):
-        return messages[-1]["content"].strip().lower().replace(" ", "_")[:40]
+        content = messages[-1]["content"]
+        if content.startswith("Reduce the following"):
+            text = content.rsplit("\n\n", 1)[-1]
+            return text.strip().lower().replace(" ", "_")[:40]
+        # Any planning prompt: finish immediately so background goal threads
+        # terminate deterministically during these tests.
+        return '{"action": "done", "params": {"success": true, "summary": "ok"}}'
 
 
 class FakeLeaf:
@@ -176,6 +182,7 @@ def test_every_declared_property_is_accepted_by_dispatch(tmp_path):
 
     sample_values = {
         "goal": "get wood",
+        "approach_hint": "chop the nearest tree",
         "priority": "urgent",
         "override": True,
         "goal_id": "no-such-goal",
@@ -265,3 +272,78 @@ def test_downstream_exception_becomes_structured_error(tmp_path):
     text = result.content[0].text
     assert "set_goal" in text
     assert "connection refused" in text
+
+
+# ---------------------------------------------------------------------------
+# approach_hint: the hard-block gate must be reachable through the MCP surface
+# ---------------------------------------------------------------------------
+
+def test_set_goal_schema_exposes_approach_hint():
+    """A client building calls from tools/list can only pass what the schema
+    declares; without this, the hard-block gate depended on a parameter no
+    caller could discover."""
+    schema = _schema_for("set_goal")
+    assert "approach_hint" in schema["properties"]
+    assert schema["properties"]["approach_hint"]["type"] == "string"
+    assert "approach_hint" not in schema.get("required", [])
+
+
+def test_hard_blocked_approach_is_refused_through_the_mcp_entry_point(tmp_path):
+    from mc_agent.memory.failures import record_failure, HARD_BLOCK_THRESHOLD
+
+    director = _director(tmp_path)
+    goal_sig = director._normalize_goal("get iron gear")
+    for _ in range(HARD_BLOCK_THRESHOLD):
+        record_failure(director._conn, goal_sig, "mine_at_spawn_y11",
+                       cause="died to lava", evidence={})
+
+    server = mcp_server.build_server(director)
+    call_entry = server.get_request_handler("tools/call")
+    result = asyncio.run(
+        call_entry.handler(
+            _fake_ctx("tools/call"),
+            CallToolRequestParams(name="set_goal", arguments={
+                "goal": "get iron gear",
+                "approach_hint": "mine at spawn y11",
+            }),
+        )
+    )
+
+    assert result.is_error is False  # a refusal is a structured answer, not an error
+    payload = json.loads(result.content[0].text)
+    assert payload["accepted"] is False
+    assert "blocked" in payload["reason"].lower()
+
+
+# ---------------------------------------------------------------------------
+# query_memory: real search over episodes AND facts
+# ---------------------------------------------------------------------------
+
+def test_query_memory_finds_episodes_by_keyword_not_whole_question(tmp_path):
+    from mc_agent.memory.episodes import create_episode
+
+    director = _director(tmp_path)
+    create_episode(director._conn, goal="get iron gear from the mountain", plan_json="[]")
+
+    # The old LIKE %<entire question>% match would find nothing for this
+    # phrasing; keyword search must.
+    result = mcp_server.query_memory(director, question="what happened with iron?")
+    assert any("iron" in e["goal"] for e in result["episodes"])
+
+
+def test_query_memory_returns_real_facts_not_hardcoded_empty(tmp_path):
+    from mc_agent.memory.facts import upsert_fact
+
+    director = _director(tmp_path)
+    upsert_fact(director._conn, kind="resource_location", key="iron_ore@5,12,5",
+                value={"block": "iron_ore"})
+
+    result = mcp_server.query_memory(director, question="where did we see iron ore?")
+    assert result["facts"], "facts must come from the real store"
+    assert "iron_ore" in result["facts"][0]["key"]
+
+
+def test_query_memory_with_no_matches_returns_empty_lists(tmp_path):
+    director = _director(tmp_path)
+    result = mcp_server.query_memory(director, question="zzz unmatched nonsense")
+    assert result == {"facts": [], "episodes": []}

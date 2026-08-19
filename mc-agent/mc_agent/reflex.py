@@ -1,7 +1,24 @@
+import logging
+import threading
 import time
 from dataclasses import dataclass, field
 
+from mc_agent import config
+
+log = logging.getLogger("mc_agent.reflex")
+
 TRIGGER_PRIORITY = ["drowning", "falling", "low_hp_combat", "hostile_nearby", "hunger"]
+
+# velocity_y below this (blocks/tick, negative = downward) counts as falling.
+# Normal walking produces small negative jitter; a real fall accelerates past
+# -0.5 within ~3 ticks. Jumping up (positive velocity) is never falling.
+FALLING_VELOCITY_THRESHOLD = -0.5
+# distance_to_ground_below is null when nothing solid exists within the leaf's
+# 8-block scan: that is WORSE than any measured distance, not safer, so it
+# maps to this sentinel (comfortably > the 3-block trigger threshold).
+GROUND_UNKNOWN_DISTANCE = 99.0
+# Hostiles closer than this trip the hostile_nearby trigger (spec section 4).
+HOSTILE_TRIGGER_RADIUS = 4.0
 
 # Vanilla Minecraft maxima, used as the "nothing is wrong" defaults when a
 # world_state dict is missing the corresponding field entirely.
@@ -32,9 +49,10 @@ class ReflexEvent:
 # just a comment.
 #
 # Every read below is a .get() with a "danger absent" default rather than a
-# direct ws[...] index. See the big comment above check() for why: most of these
-# fields are not produced by anything in the codebase yet, so a direct index
-# would raise KeyError the moment real perception data is passed in.
+# direct ws[...] index: the derived fields (fall_distance, hp_drop_this_tick,
+# nearby_hostiles_within_4) are produced by enrich_world_state() below, and a
+# raw/partial payload that skipped enrichment must degrade to "no trigger",
+# never to a KeyError crash inside the safety layer.
 _CONDITIONS = {
     "drowning": lambda ws: ws.get("air", MAX_AIR) < 5,
     "falling": lambda ws: ws.get("fall_distance", 0) > 3,
@@ -56,29 +74,23 @@ class Reflex:
     def __init__(self, leaf_client):
         self._leaf = leaf_client
 
-    # !!! KNOWN GAP -- READ BEFORE WIRING REFLEX INTO A LIVE LOOP !!!
+    # check() consumes the ENRICHED world-state shape: the raw leaf payload
+    # (which now carries `air`, `is_on_ground`, `velocity_y`,
+    # `distance_to_ground_below` and `nearby_hostiles`) passed through
+    # enrich_world_state() below, which derives `fall_distance`,
+    # `hp_drop_this_tick` (by diffing successive ticks -- the leaf holds no
+    # cross-call state by design), `nearby_hostiles_within_4` and
+    # `threat_position`. ReflexRunner does that mapping every tick. The
+    # defensive .get() defaults remain so a raw/partial payload degrades to
+    # "no trigger" instead of a KeyError crash in the safety layer.
     #
-    # get_world_state (mc-leaf/primitives.mjs) does NOT yet produce
-    # `air`, `fall_distance`, `hp_drop_this_tick`, `nearby_hostiles_within_4`
-    # or `threat_position`. It returns only `position`, `health`, `food`,
-    # `inventory` and `nearby_entities` (and `nearby_entities` carries a
-    # distance but no position, so it cannot supply `threat_position` either).
-    #
-    # The defensive `.get(key, <danger-absent default>)` access below prevents a
-    # crash (KeyError) when check() is handed real leaf data, but it does NOT
-    # make those triggers functional: with the real world_state shape, the
-    # drowning / falling / hp-drop / hostile-nearby conditions all evaluate to
-    # False permanently, because their inputs default to "safe". Only the
-    # health < 6 and food < 6 halves of the trigger table actually fire on real
-    # data today.
-    #
-    # A future perception adapter -- extending get_world_state (air via
-    # bot.oxygenLevel, fall_distance via bot.entity.velocity/onGround tracking,
-    # hp_drop_this_tick via diffing bot.health between ticks, hostiles +
-    # threat_position via filtering bot.entities by mob type and exposing
-    # e.position) and mapping it into this dict -- is REQUIRED before Reflex can
-    # be wired into a live loop and trusted as the safety layer the spec
-    # (Section 4) describes.
+    # DELIBERATE DEVIATION from spec section 4: the spec's hostile trigger is
+    # "hostile mob within 4 blocks + LoS", but the pinned mineflayer (4.x) has
+    # no reliable entity line-of-sight API (bot.canSeeBlock() is blocks-only),
+    # so the leaf ships no LoS field rather than a fake one. LoS is treated as
+    # unknown-and-assumed-true: the trigger fires on distance alone. That errs
+    # toward firing behind a wall (a wasted retreat) rather than not firing in
+    # the open (a death).
     def check(self, world_state: dict) -> ReflexEvent | None:
         # `position` is the one field real data always carries, but if it is
         # somehow absent perception is broken outright: return None rather than
@@ -100,7 +112,12 @@ class Reflex:
         event = self.check(world_state)
         if event is None:
             return None
+        return self.act(event)
 
+    def act(self, event: ReflexEvent) -> ReflexEvent:
+        """Execute the mitigating leaf primitive for an already-detected
+        trigger. Split from tick() so ReflexRunner can insert the `abort`
+        preemption call between detection and mitigation."""
         pos = event.position
         flee_target = self._flee_target(pos, event.threat_position)
         # place_block_underneath calls the `place` primitive without an explicit
@@ -162,3 +179,167 @@ class Reflex:
             "y": pos["y"],
             "z": pos["z"] + (dz / magnitude) * distance,
         }
+
+
+# ---------------------------------------------------------------------------
+# Perception adapter: raw leaf payload -> the trigger-table fields
+# ---------------------------------------------------------------------------
+
+def enrich_world_state(raw: dict, previous_health: float | None) -> dict:
+    """Derive the fields the trigger table reads from the raw leaf payload.
+
+    The leaf reports only raw physical facts (spec section 2: no decisions in
+    the leaf); everything judgment-shaped happens here:
+
+      hp_drop_this_tick       previous tick's health minus this tick's (>= 0).
+                              The leaf holds no cross-call state by design, so
+                              the diff across successive ticks is ours to make.
+      nearby_hostiles_within_4  any hostile closer than HOSTILE_TRIGGER_RADIUS.
+                              LoS is unavailable (see the comment in check())
+                              so distance alone decides.
+      threat_position         nearest hostile's position (the leaf sorts
+                              nearest-first) -- gives _flee_target a real
+                              direction to flee AWAY from.
+      fall_distance           0 unless genuinely falling (airborne with
+                              velocity_y below FALLING_VELOCITY_THRESHOLD);
+                              then the measured empty space below, or
+                              GROUND_UNKNOWN_DISTANCE when the leaf found
+                              nothing solid within its 8-block scan (null =
+                              worse than any measured distance, not safer).
+    """
+    ws = dict(raw)
+
+    health = raw.get("health")
+    if previous_health is not None and isinstance(health, (int, float)):
+        ws["hp_drop_this_tick"] = max(0, previous_health - health)
+    else:
+        ws["hp_drop_this_tick"] = 0
+
+    hostiles = raw.get("nearby_hostiles") or []
+    ws["nearby_hostiles_within_4"] = any(
+        isinstance(h, dict) and h.get("distance", GROUND_UNKNOWN_DISTANCE) < HOSTILE_TRIGGER_RADIUS
+        for h in hostiles
+    )
+    if hostiles and isinstance(hostiles[0], dict) and hostiles[0].get("position"):
+        ws["threat_position"] = hostiles[0]["position"]
+
+    on_ground = raw.get("is_on_ground", True)
+    velocity_y = raw.get("velocity_y", 0)
+    if not on_ground and isinstance(velocity_y, (int, float)) \
+            and velocity_y < FALLING_VELOCITY_THRESHOLD:
+        below = raw.get("distance_to_ground_below")
+        ws["fall_distance"] = below if isinstance(below, (int, float)) else GROUND_UNKNOWN_DISTANCE
+    else:
+        ws["fall_distance"] = 0
+
+    return ws
+
+
+# ---------------------------------------------------------------------------
+# The runner: the thread that makes Reflex an actual safety layer
+# ---------------------------------------------------------------------------
+
+class ReflexRunner:
+    """Ticks Reflex continuously on its own daemon thread (spec section 4).
+
+    Per tick: read world state from the leaf (short timeout -- a stale answer
+    is useless to a safety layer, skip and read fresh next tick), enrich it,
+    check the trigger table, and on a firing: call `abort` (preemption -- the
+    Director's in-flight move_to/mine resolves with aborted:true), take the
+    mitigation, then hand the note to the Director as a plain observation via
+    observe_reflex(). Calls no LLM and touches no memory directly.
+
+    NEVER STOPPABLE: deliberately no stop()/close() method -- the spec is
+    explicit that nothing, including the `stop` MCP tool, halts Reflex. The
+    thread is a daemon, so it dies only with the process.
+    _shutdown_for_tests() exists solely so the test suite doesn't leak
+    spinning threads; production code must never call it.
+
+    Retrigger cooldown: after a mitigation, the same trigger is suppressed
+    for `retrigger_cooldown` seconds so one continuous danger counts as one
+    firing. Without it, "3 firings of the same trigger -> episode aborted"
+    (Director.note_reflex_event) would trip within 3 ticks of any danger the
+    mitigation takes longer than that to clear. A *different* trigger firing
+    is never suppressed.
+    """
+
+    def __init__(self, leaf_client, director=None, reflex: Reflex | None = None,
+                 tick_hz: float | None = None,
+                 retrigger_cooldown: float | None = None):
+        self._leaf = leaf_client
+        self._director = director
+        self._reflex = reflex or Reflex(leaf_client)
+        hz = tick_hz if tick_hz is not None else config.REFLEX_TICK_HZ
+        self._interval = 1.0 / hz
+        self._cooldown = (retrigger_cooldown if retrigger_cooldown is not None
+                          else config.REFLEX_RETRIGGER_COOLDOWN)
+        self._previous_health: float | None = None
+        self._last_fired: dict[str, float] = {}
+        self._thread: threading.Thread | None = None
+        self._test_shutdown = threading.Event()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="reflex")
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._test_shutdown.is_set():
+            started = time.monotonic()
+            try:
+                self.tick_once()
+            except Exception:  # noqa: BLE001 -- the safety loop must never die
+                log.exception("reflex tick crashed; continuing")
+            elapsed = time.monotonic() - started
+            remaining = self._interval - elapsed
+            if remaining > 0:
+                self._test_shutdown.wait(remaining)
+
+    def tick_once(self) -> ReflexEvent | None:
+        """One full detect -> preempt -> mitigate -> note cycle. Public so
+        tests (and the chaos suite) can drive single deterministic ticks."""
+        try:
+            raw = self._leaf.call("get_world_state", {},
+                                  timeout=config.REFLEX_STATE_TIMEOUT)
+        except Exception:  # noqa: BLE001 -- leaf down != reflex down
+            return None
+        if not isinstance(raw, dict):
+            return None
+
+        world_state = enrich_world_state(raw, self._previous_health)
+        health = raw.get("health")
+        if isinstance(health, (int, float)):
+            self._previous_health = health
+
+        event = self._reflex.check(world_state)
+        if event is None:
+            return None
+
+        now = time.monotonic()
+        last = self._last_fired.get(event.trigger)
+        if last is not None and self._cooldown > 0 and (now - last) < self._cooldown:
+            return None
+        self._last_fired[event.trigger] = now
+
+        # Preempt FIRST: the abort makes the Director's in-flight primitive
+        # resolve promptly (aborted:true) so the mitigation isn't fighting a
+        # still-running pathfinder goal.
+        try:
+            self._leaf.call("abort", {}, timeout=config.REFLEX_STATE_TIMEOUT)
+        except Exception:  # noqa: BLE001 -- still mitigate even if abort failed
+            log.warning("reflex abort call failed", exc_info=True)
+
+        self._reflex.act(event)
+
+        if self._director is not None:
+            try:
+                self._director.observe_reflex(event)
+            except Exception:  # noqa: BLE001 -- bookkeeping must not stop mitigation
+                log.exception("director bookkeeping raised on reflex note")
+        return event
+
+    def _shutdown_for_tests(self) -> None:
+        """TEST-ONLY teardown so the suite doesn't leak spinning threads.
+        Production reflex is never stopped -- see the class docstring."""
+        self._test_shutdown.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)

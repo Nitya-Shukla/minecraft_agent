@@ -27,6 +27,7 @@ from mc_agent.leaf_client import LeafClient
 from mc_agent.mcp_server import build_server
 from mc_agent.memory.db import get_connection, run_migrations
 from mc_agent.omniroute_client import OmniRouteClient
+from mc_agent.reflex import ReflexRunner
 
 log = logging.getLogger("mc_agent")
 
@@ -35,11 +36,15 @@ def build_director(
     db_path: Path | None = None,
     leaf_dir: Path | None = None,
     start_leaf: bool = True,
-) -> tuple[Director, LeafClient]:
-    """Construct the three real dependencies and the Director over them.
+) -> tuple[Director, LeafClient, ReflexRunner]:
+    """Construct the real dependencies, the Director over them, and the
+    ReflexRunner over the same leaf and director.
 
-    Returns the LeafClient alongside the Director so the caller can shut the
-    Node subprocess down; the Director keeps no public handle to it.
+    Returns the LeafClient alongside so the caller can shut the Node
+    subprocess down, and the ReflexRunner so the caller can start it once the
+    leaf is live. The runner is only STARTED when the leaf is (each reflex
+    tick is a leaf call, and LeafClient auto-respawns Node on call, so ticking
+    without start_leaf would spawn a bot connection nobody asked for).
 
     `start_leaf=False` exists so the wiring can be exercised in a unit test
     without spawning Node and connecting to a live Minecraft server.
@@ -53,7 +58,16 @@ def build_director(
 
     omniroute = OmniRouteClient()
 
-    return Director(leaf_client=leaf, conn=conn, omniroute=omniroute), leaf
+    director = Director(leaf_client=leaf, conn=conn, omniroute=omniroute)
+    # The safety layer (spec section 4): ticks continuously on its own daemon
+    # thread, preempts the Director via the abort primitive, and is never
+    # stopped by anything — including the stop MCP tool, which only reaches
+    # director.stop(). It dies only with the process.
+    runner = ReflexRunner(leaf, director=director)
+    if start_leaf:
+        runner.start()
+
+    return director, leaf, runner
 
 
 async def _serve(server) -> None:
@@ -64,9 +78,9 @@ async def _serve(server) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
-    director, leaf = build_director()
+    director, leaf, _runner = build_director()
     server = build_server(director)
-    log.info("mc-agent MCP server ready on stdio (leaf dir: %s)", LEAF_DIR)
+    log.info("mc-agent MCP server ready on stdio (leaf dir: %s); reflex ticking", LEAF_DIR)
     try:
         asyncio.run(_serve(server))
     finally:

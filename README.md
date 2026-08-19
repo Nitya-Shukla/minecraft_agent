@@ -15,12 +15,33 @@ Implementation plan and build history:
 
 ## Status
 
-The supporting layers are implemented and tested: the Mineflayer leaf and its
-primitives, the MCP tool surface, the SQLite memory layer, and the reflex
-trigger logic. Two pieces are not yet wired end-to-end — the autonomous
-plan/act/observe loop that drives a goal to completion, and the perception
-fields most reflex triggers read — so today `set_goal` records a goal without
-driving it, and only the low-health and low-food reflexes see real data.
+All layers are implemented and unit-tested end-to-end against fakes: the
+Mineflayer leaf and its primitives (including `abort` for preemption), the MCP
+tool surface, the SQLite memory layer, the Director's plan/act/observe loop,
+and the Reflex safety loop.
+
+- `set_goal` now actually drives the goal: it returns immediately and a
+  background loop observes (world state + reflex notes + memory), asks the
+  fast-tier LLM for one next action under a strict JSON contract, validates it
+  defensively (fences/prose/None/truncated JSON/unknown actions all survive),
+  executes it via the leaf, and terminates honestly (done / blocked / aborted,
+  with guards against spinning forever on LLM calls).
+- Reflex ticks continuously on its own thread (rate in
+  `mc_agent/config.py:REFLEX_TICK_HZ`), computes HP drop by diffing successive
+  ticks, preempts in-flight primitives via `abort`, and hands the Director a
+  plain observation note. It is never stoppable — `stop` only interrupts the
+  Director. Three firings of the same trigger in one episode auto-abort it
+  into the failure index.
+- The hard-block gate is enforced both at `set_goal` (against an optional
+  `approach_hint`, now exposed in the tool schema) and inside the loop against
+  the approach the planner actually declares.
+- `get_status` reports real hp/hunger/position (degrading to `"unknown"` when
+  the leaf is unreachable) and the last reflex event; `query_memory` does
+  keyword search over episodes **and** facts.
+
+**The full pipeline has not yet been proven against live infrastructure**
+(real Paper server + real OmniRoute model): the integration and smoke tiers
+below are the required next validation step.
 [Known gaps](#known-gaps) below is the precise, current list.
 
 ## Layout
@@ -164,25 +185,35 @@ call and a running world.
 
 ## Known gaps
 
-Two things are deliberately unfinished and documented in-code rather than
-papered over:
+Honest list of what still isn't done or proven:
 
-- **Perception is incomplete, so most Reflex triggers cannot fire yet.**
-  `get_world_state` returns only `position`, `health`, `food`, `inventory` and
-  `nearby_entities`. `Reflex.check()` also wants `air`, `fall_distance`,
-  `hp_drop_this_tick`, `nearby_hostiles_within_4` and `threat_position`, which
-  nothing produces. Access is defensive (safe defaults, no crash), but the
-  drowning / falling / hp-drop / hostile-nearby triggers evaluate to False
-  against real data — only the `health < 6` and `food < 6` conditions are live.
-  A perception adapter extending `get_world_state` is required before Reflex can
-  be trusted as the safety layer. See the comment above `Reflex.check()`.
-- **There is no autonomous plan/act/observe loop yet.** `set_goal` creates an
-  episode and returns; nothing ticks it toward completion, so `get_status` stays
-  `acting` until `stop` is called. See the plan's "Post-Plan Note" and
-  `docs/SMOKE_TEST.md`.
+- **No live-infrastructure validation of the new loops yet.** Every Director
+  and Reflex behavior is proven against fakes only. The reflex chaos tests
+  (including the new real-preemption test) and the end-to-end smoke test have
+  not been run against a live Paper server + OmniRoute since the loops landed.
+  In particular, `REFLEX_TICK_HZ = 10` is a reasoned default (transport
+  measured at ~21k calls/s against an echo process; mineflayer's real per-call
+  cost is unmeasured), not a measured one.
+- **No line-of-sight on the hostile trigger.** The pinned mineflayer has no
+  reliable entity-LoS API, so the spec's "hostile within 4 + LoS" trigger
+  fires on distance alone (deviation documented above `Reflex.check()`). It
+  can waste a retreat on a mob behind a wall; it cannot miss one in the open.
+- **`priority: "urgent"` preempts; there is no queue.** A normal `set_goal`
+  while a goal is running is refused (`busy`); `urgent` aborts the running
+  goal and starts. Nothing ever queues goals.
+- **Goal ids do not survive restarts.** They are session-scoped handles;
+  `get_status` on an unknown id says so explicitly and points at
+  `query_memory` for the durable episode record.
+- **The falling mitigation is still item-blind.** `place_block_underneath`
+  calls `place` with `item: null`, which safely returns `placed: false` when
+  nothing suitable is held — the bot detects the fall but usually cannot yet
+  catch itself.
+- **`scripts/run_smoke_test.py`'s narrative is stale.** It still describes the
+  pre-loop world ("get_status will report acting forever"); with the loop
+  live, a smoke run should now poll for a real terminal state. Update it when
+  next run against live infra.
 
 Also deferred (each needs real design work, not a mechanical fix): `craft()`'s
-count reporting and crafting-table support, `place()`'s item selection for the
-falling trigger, a real Reflex/Director preemption mechanism, and
-`query_memory`'s FTS-over-facts behaviour (it currently LIKE-matches episodes
-only).
+count reporting and crafting-table support, skill promotion/reuse in the loop
+(the skills store is read via `list_skills` but the Director does not yet
+promote or replay skills), and `eta_estimate` in `get_status`.

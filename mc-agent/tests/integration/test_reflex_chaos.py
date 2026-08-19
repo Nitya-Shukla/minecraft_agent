@@ -278,3 +278,97 @@ def test_creeper_within_4_blocks_triggers_hostile_nearby():
 
         if final_position is not None:
             print(f"bot's final position after teardown: {final_position}")
+
+
+@pytest.mark.integration
+def test_reflex_runner_preempts_a_real_in_flight_move_to():
+    """The full preemption path against live infrastructure, no fakes and no
+    LLM: a real multi-second pathfinder move_to is in flight when a real
+    creeper appears within the 4-block trigger radius; a single ReflexRunner
+    tick must (1) detect it from the leaf's real nearby_hostiles payload via
+    enrich_world_state, (2) call the real abort primitive so the in-flight
+    move_to resolves promptly with aborted:true instead of running to
+    completion or timing out, (3) execute a real flee mitigation that
+    measurably increases distance from the creeper.
+
+    ReflexRunner is constructed without a Director on purpose: the handoff
+    note (observe_reflex -> next planning prompt) is covered by unit tests
+    and needs no live server; what ONLY a live server can prove is the
+    transport-level preemption of a genuinely in-flight pathfinder call.
+    """
+    import threading
+
+    from mc_agent.reflex import ReflexRunner
+
+    client = LeafClient(LEAF_DIR)
+    client.start()
+    try:
+        time.sleep(8)  # let the real mineflayer bot connect and spawn
+
+        _prepare_arena()
+        heal_resp = _rcon_command(
+            f"effect give {BOT_USERNAME} minecraft:instant_health 1 10 true"
+        )
+        assert "No entity was found" not in heal_resp, heal_resp
+        time.sleep(1)
+
+        state = client.call("get_world_state", {})
+        start_pos = state["position"]
+
+        # A real, slow pathfind across the platform (the arena is 13x13, so
+        # aim near its far edge): long enough that the creeper summon and the
+        # reflex tick land while it is genuinely in flight.
+        far_target = {"x": start_pos["x"] + 5, "y": start_pos["y"], "z": start_pos["z"] + 5}
+        move_result: dict = {}
+
+        def _move():
+            move_result.update(client.call("move_to", far_target, timeout=30.0))
+
+        mover = threading.Thread(target=_move)
+        mover.start()
+        time.sleep(0.3)  # let goto() actually engage the pathfinder
+
+        creeper_pos = {"x": start_pos["x"] + 2, "y": start_pos["y"], "z": start_pos["z"]}
+        response = _rcon_command(
+            f"summon creeper {creeper_pos['x']} {creeper_pos['y']} {creeper_pos['z']} {{NoAI:1b}}"
+        )
+        assert "Summoned new Creeper" in response, response
+        time.sleep(0.5)  # let the entity reach the bot's world model
+
+        runner = ReflexRunner(client, director=None)
+        event = runner.tick_once()
+
+        # The real hostile tripped the real trigger through the real adapter.
+        assert event is not None, "reflex tick saw no danger despite a creeper at 2 blocks"
+        assert event.trigger == "hostile_nearby"
+
+        # The Director-side call resolved promptly and honestly: aborted, not
+        # arrived, not a LeafTimeoutError.
+        mover.join(timeout=10.0)
+        assert not mover.is_alive(), "in-flight move_to did not resolve after abort"
+        assert move_result.get("aborted") is True, move_result
+        assert move_result.get("arrived") is False, move_result
+
+        # The mitigation genuinely fled: farther from the creeper than the
+        # bot was when the threat appeared.
+        after = client.call("get_world_state", {})["position"]
+
+        def _dist(a: dict, b: dict) -> float:
+            return ((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5
+
+        assert _dist(after, creeper_pos) > _dist(start_pos, creeper_pos)
+    finally:
+        final_position = None
+        try:
+            final_position = _return_bot_to_safe_ground(client)
+        except Exception as exc:  # pragma: no cover - best effort teardown
+            print(f"WARNING: failed to return bot to safe ground: {exc!r}")
+        finally:
+            client.stop()
+        try:
+            _rcon_command("kill @e[type=minecraft:creeper]")
+            _rcon_command("gamerule doMobSpawning true")
+        except Exception:
+            pass
+        if final_position is not None:
+            print(f"bot's final position after teardown: {final_position}")

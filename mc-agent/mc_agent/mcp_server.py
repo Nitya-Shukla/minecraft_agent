@@ -9,12 +9,15 @@ from mcp.types import (
 )
 import json
 
+from mc_agent.memory.db import search as _search
 from mc_agent.memory.skills import list_skills as _list_skills
 from mc_agent.memory.failures import explain_failure as _explain_failure
 
 
-def set_goal(director, goal: str, priority: str = "normal", override: bool = False) -> dict:
-    return director.set_goal(goal, priority=priority, override=override)
+def set_goal(director, goal: str, priority: str = "normal", override: bool = False,
+             approach_hint: str | None = None) -> dict:
+    return director.set_goal(goal, priority=priority, override=override,
+                             approach_hint=approach_hint)
 
 
 def get_status(director, goal_id: str | None = None) -> dict:
@@ -26,10 +29,11 @@ def stop(director, goal_id: str | None = None, reason: str | None = None) -> dic
 
 
 def query_memory(director, question: str) -> dict:
-    rows = director._conn.execute(
-        "SELECT * FROM episodes WHERE goal LIKE ? LIMIT 10", (f"%{question}%",)
-    ).fetchall()
-    return {"facts": [], "episodes": [dict(r) for r in rows]}
+    # Keyword search over episodes AND facts (memory.db.search): a natural-
+    # language question matches on its keywords, ranked by how many hit —
+    # not on the whole sentence appearing verbatim in a goal.
+    result = _search(director._conn, question, limit=10)
+    return {"facts": result["facts"], "episodes": result["episodes"]}
 
 
 def list_skills_tool(director) -> list[dict]:
@@ -74,12 +78,27 @@ _TOOL_DEFINITIONS = [
                 "type": "string",
                 "enum": ["normal", "urgent"],
                 "default": "normal",
-                "description": "Goal priority; defaults to 'normal'.",
+                "description": (
+                    "'normal' is refused while another goal is running; "
+                    "'urgent' preempts (aborts) the running goal and starts "
+                    "immediately."
+                ),
             },
             "override": {
                 "type": "boolean",
                 "default": False,
                 "description": "Force a hard-blocked approach (>=3 recorded failures) to be attempted anyway.",
+            },
+            "approach_hint": {
+                "type": "string",
+                "description": (
+                    "Optional: the approach you want tried, e.g. 'mine at spawn "
+                    "y11'. Checked against the failure index up front — a "
+                    "hard-blocked approach (3+ recorded failures) is refused "
+                    "with accepted=false unless override=true. The planner's "
+                    "own chosen approaches are checked during execution "
+                    "regardless of whether a hint is given."
+                ),
             },
         },
         "required": ["goal"]}),
