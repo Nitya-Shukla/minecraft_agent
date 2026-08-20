@@ -163,7 +163,8 @@ export async function mine(bot, { x, y, z }) {
   return { mined, block: originalName, aborted: false }
 }
 export async function place(bot, { x, y, z, item }) {
-  const held = bot.inventory.items().find((i) => i.name === item)
+  const wantedItem = canonicalRegistryName(item)
+  const held = bot.inventory.items().find((i) => i.name === wantedItem)
   if (!held) return { placed: false }
 
   await bot.equip(held, 'hand')
@@ -248,6 +249,8 @@ function diagnoseCraftFailure(bot, itemDef, tableBlock) {
 export async function craft(bot, { item, count }) {
   const wanted = Math.max(1, Math.floor(count || 1))
   const mcData = bot.registry
+  // Accept `minecraft:stick` as readily as `stick` -- see canonicalRegistryName.
+  item = canonicalRegistryName(item)
   const itemDef = mcData.itemsByName[item]
   if (!itemDef) return { crafted: false, count: 0, reason: 'unknown_item' }
 
@@ -359,11 +362,24 @@ function resolveBlockNames(bot, names) {
   const unknown = []
   const blocksByName = (bot.registry && bot.registry.blocksByName) || {}
   for (const name of names) {
-    const def = blocksByName[name]
+    const def = blocksByName[canonicalRegistryName(name)]
     if (def) ids.add(def.id)
     else if (!unknown.includes(name)) unknown.push(name)
   }
   return { ids, unknown }
+}
+
+// `minecraft:oak_log` and `oak_log` are both correct ways to name a block --
+// the namespaced form is the canonical one in commands and data packs -- but
+// the registry is keyed on the bare name only. Which form a model emits is
+// pure coin-flip: in one comparison run, groq/gpt-oss-120b and glm-5.2 said
+// `oak_log` while mistral-medium and nemotron said `minecraft:oak_log`. Left
+// unhandled, half of a fallback ladder silently resolves nothing and the bot
+// reports "no blocks found" while standing in a forest. Strip the default
+// namespace (and normalise case/space) rather than making the caller guess.
+export function canonicalRegistryName(name) {
+  if (typeof name !== 'string') return name
+  return name.trim().toLowerCase().replace(/^minecraft:/, '').replace(/\s+/g, '_')
 }
 
 // Targeted block search. params:

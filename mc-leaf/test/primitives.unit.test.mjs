@@ -11,7 +11,7 @@ import assert from 'node:assert'
 import { PassThrough } from 'node:stream'
 import readline from 'node:readline'
 import { Vec3 } from 'vec3'
-import { get_world_state, abort, move_to, mine, craft, find_blocks, NOTABLE_CACHE_TTL_MS } from '../primitives.mjs'
+import { get_world_state, abort, move_to, mine, craft, find_blocks, canonicalRegistryName, NOTABLE_CACHE_TTL_MS } from '../primitives.mjs'
 import { attachRpc } from '../index.mjs'
 
 function stubBot(entities, overrides = {}) {
@@ -948,4 +948,27 @@ test('a failing bot.chat() is logged and skipped; later lines still send', async
 test('exported chat constants respect the protocol hard limits', () => {
   assert.ok(CHAT_MAX_LENGTH > 0 && CHAT_MAX_LENGTH <= 256)
   assert.ok(CHAT_SEND_INTERVAL_MS >= 500)
+})
+
+// --- namespaced ids: `minecraft:oak_log` must work as well as `oak_log` ---
+// Both forms are correct Minecraft ids (the namespaced one is canonical in
+// commands and data packs) and which one a model emits is coin-flip: in a
+// live comparison, groq/gpt-oss-120b and glm-5.2 said `oak_log` while
+// mistral-medium and nemotron said `minecraft:oak_log`. Unhandled, half of a
+// fallback ladder silently finds nothing while the bot stands in a forest.
+test('canonicalRegistryName strips the default namespace and normalises', () => {
+  assert.equal(canonicalRegistryName('minecraft:oak_log'), 'oak_log')
+  assert.equal(canonicalRegistryName('oak_log'), 'oak_log')
+  assert.equal(canonicalRegistryName('  MINECRAFT:Oak_Log '), 'oak_log')
+  assert.equal(canonicalRegistryName('oak log'), 'oak_log')
+  // Non-strings pass through untouched rather than throwing.
+  assert.equal(canonicalRegistryName(undefined), undefined)
+})
+
+test('find_blocks resolves namespaced block ids instead of reporting them unknown', async () => {
+  const { bot } = blockSearchBot({ positions: [[3, 64, 0]] })
+  const result = await find_blocks(bot, { names: ['minecraft:oak_log'] })
+  assert.deepEqual(result.unknown_names, [])
+  assert.equal(result.blocks.length, 1)
+  assert.equal(result.blocks[0].name, 'oak_log')
 })
