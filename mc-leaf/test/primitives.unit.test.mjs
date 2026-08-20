@@ -972,3 +972,38 @@ test('find_blocks resolves namespaced block ids instead of reporting them unknow
   assert.equal(result.blocks.length, 1)
   assert.equal(result.blocks[0].name, 'oak_log')
 })
+
+// --- dispatch diagnosis and envelope hygiene ---
+
+test('an unknown method before spawn reports unknown_method, not bot_not_spawned', async () => {
+  // Readiness must not mask a misspelled method name: "wait for spawn" and
+  // "no such primitive" call for entirely different fixes on the caller side.
+  const methods = { ping: async () => ({ pong: true }) }
+  const h = rpcHarness({ methods, isReady: () => false })
+
+  h.send({ id: 1, method: 'nope', params: {} })
+  assert.deepStrictEqual(await h.nextResponse(), { id: 1, error: 'unknown_method' })
+})
+
+test('a request without an id is rejected outright: no response frame is ever emitted for it', async () => {
+  // The protocol says id-less frames are pushes only. Answering an id-less
+  // request would emit {"result":...} with neither id nor event -- a frame
+  // every client silently discards. Reject it (stderr) instead.
+  const methods = { ping: async () => ({ pong: true }) }
+  const h = rpcHarness({ methods })
+
+  h.send({ method: 'ping', params: {} }) // no id
+  h.send({ id: 9, method: 'ping', params: {} })
+
+  // The only frame on the wire is the answer to the id-carrying request.
+  assert.deepStrictEqual(await h.nextResponse(), { id: 9, result: { pong: true } })
+  await new Promise((r) => setTimeout(r, 30))
+  await assert.rejects(() => h.nextResponse(), /timed out/, 'no frame may answer an id-less request')
+})
+
+test('an id of 0 is a valid id and gets a normal response', async () => {
+  const methods = { ping: async () => ({ pong: true }) }
+  const h = rpcHarness({ methods })
+  h.send({ id: 0, method: 'ping', params: {} })
+  assert.deepStrictEqual(await h.nextResponse(), { id: 0, result: { pong: true } })
+})

@@ -11,6 +11,9 @@ Speaks the pinned Unix-socket protocol without any Minecraft connection:
   ``subscribe``\\ d to ``"chat"``.
 * refuses to bind over a live socket (exits 1), removes a stale socket file,
   and keeps serving when a client disconnects -- the bot outlives clients.
+* writes its pid to ``<socket_path>.pid`` on successful bind and removes it
+  on clean exit (only if the pid inside is its own) -- the pinned mc-leaf
+  contract that lets ANY client kill a daemon that is provably wedged.
 
 Invocation matches what LeafClient spawns::
 
@@ -25,9 +28,13 @@ Methods: ``echo`` (returns ``{"echo": params}``), ``slow`` (sleeps
 ``abort``), ``subscribe`` (``{"subscribed": events}``), ``emit_chat``
 (pushes a chat event to every chat subscriber, then answers
 ``{"emitted": N}``), ``pid`` (``{"pid": <os.getpid()>}``), ``say``
-(``{"queued": 1}``). Unknown methods answer an error envelope (which the
-abort-probe correctly treats as proof of life).
+(``{"queued": 1}``), ``abort`` (counts the call, ``{"aborted": true}``) and
+``abort_count`` (``{"aborts": N}`` -- lets tests prove the liveness probe is
+side-effect-free). There is deliberately NO ``ping`` method: unknown methods
+answer an error envelope, which the liveness probe correctly treats as proof
+of life -- exactly like the real daemon, which has no ping either.
 """
+import atexit
 import fcntl
 import json
 import os
@@ -39,6 +46,7 @@ import time
 frozen = threading.Event()
 subscribers_lock = threading.Lock()
 chat_subscribers = []  # list of (conn, send_lock)
+abort_calls = [0]
 
 
 def send_line(conn, lock, obj):
@@ -52,7 +60,7 @@ def send_line(conn, lock, obj):
 
 def handle_request(conn, lock, msg):
     if frozen.is_set():
-        return  # genuinely unresponsive: answers NOTHING, not even abort
+        return  # genuinely unresponsive: answers NOTHING, not even a probe
     method = msg.get("method")
     params = msg.get("params") or {}
     rid = msg.get("id")
@@ -73,6 +81,13 @@ def handle_request(conn, lock, msg):
         return
     if method == "say":
         send_line(conn, lock, {"id": rid, "result": {"queued": 1}})
+        return
+    if method == "abort":
+        abort_calls[0] += 1
+        send_line(conn, lock, {"id": rid, "result": {"aborted": True}})
+        return
+    if method == "abort_count":
+        send_line(conn, lock, {"id": rid, "result": {"aborts": abort_calls[0]}})
         return
     if method == "subscribe":
         events = params.get("events") or []
@@ -173,6 +188,24 @@ def main() -> int:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(sock_path)
     server.listen(16)
+
+    # The pinned pidfile contract: pid written on successful bind, removed on
+    # clean exit only if the pid inside is still our own (never clobber a
+    # successor's file). A SIGKILLed daemon leaves it behind on purpose --
+    # the killer cleans it up.
+    pid_path = sock_path + ".pid"
+    with open(pid_path, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+
+    def _remove_own_pidfile():
+        try:
+            with open(pid_path, encoding="utf-8") as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.unlink(pid_path)
+        except OSError:
+            pass
+
+    atexit.register(_remove_own_pidfile)
     while True:
         conn, _ = server.accept()
         threading.Thread(target=serve_connection, args=(conn,), daemon=True).start()

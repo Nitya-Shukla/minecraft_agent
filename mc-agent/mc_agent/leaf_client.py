@@ -1,5 +1,7 @@
 import json
+import os
 import queue
+import signal
 import socket as socket_mod
 import subprocess
 import threading
@@ -65,19 +67,26 @@ class _SocketGen:
 
     Teardown DISCONNECTS ONLY: the daemon is shared with other clients (the
     Hermes chat plugin) and the bot deliberately outlives any one client.
-    The single exception is ``kill_stuck()``: a daemon that ignored even an
-    abort probe is wedged for every client, and its listening socket would
-    keep accepting doomed connections forever -- so the client that SPAWNED
-    it (and therefore holds its Popen handle) may kill it, letting the next
-    call spawn a healthy replacement. A daemon we merely connected to is not
-    ours to kill.
+    The single exception is ``kill_stuck()``: a daemon that ignored even a
+    liveness probe is wedged for EVERY client, and its listening socket
+    would keep accepting doomed connections forever -- so it is killed,
+    letting the next call spawn a healthy replacement. Two paths find its
+    pid: the Popen handle when THIS generation spawned the daemon, and
+    otherwise ``<socket_path>.pid`` -- the daemon writes its pid there on
+    successful bind and removes it on clean exit (the pinned mc-leaf
+    contract), which covers daemons started by another client, by
+    scripts/mc-stack.sh, or whose handle was lost across a reconnect. A
+    HEALTHY daemon is never killed through either path: kill_stuck() runs
+    only after the probe went unanswered.
     """
 
     def __init__(self, sock: socket_mod.socket,
-                 spawned_daemon: subprocess.Popen | None = None):
+                 spawned_daemon: subprocess.Popen | None = None,
+                 socket_path: Path | None = None):
         self.sock = sock
         self._file = sock.makefile("r", encoding="utf-8")
         self.spawned_daemon = spawned_daemon
+        self._socket_path = socket_path
         self._dead = False
 
     def write_line(self, line: str) -> None:
@@ -113,6 +122,58 @@ class _SocketGen:
                 daemon.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        # Also (or instead, when there is no handle): the pidfile path. After
+        # a handle-kill this just cleans up the stale pidfile; without a
+        # handle it is the only way to stop a wedged daemon from accepting
+        # doomed connections from every client forever.
+        self._kill_via_pidfile()
+
+    def _kill_via_pidfile(self) -> None:
+        """Kill the daemon named by ``<socket_path>.pid`` and remove the
+        file. Only ever called after a failed liveness probe (the daemon is
+        provably wedged for every client). A missing, unparsable, or
+        stale pidfile degrades to doing nothing -- never guess at a pid."""
+        path = self._socket_path
+        if path is None:
+            return
+        pidfile = Path(str(path) + ".pid")
+        try:
+            raw = pidfile.read_text().strip()
+        except OSError:
+            return  # no pidfile: nothing identifiable to kill
+        try:
+            pid = int(raw)
+        except ValueError:
+            return  # garbage: not ours to guess about
+        if pid <= 1 or pid == os.getpid():
+            return
+        try:
+            # SIGKILL, not SIGTERM: a daemon that ignored the probe has a
+            # wedged event loop and will not run signal handlers either.
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # stale pidfile: the process is already gone
+        except (PermissionError, OSError):
+            return  # not our process to kill; leave its pidfile alone too
+        else:
+            # Wait briefly for the pid to actually die, so the next call's
+            # respawn isn't racing a corpse that still holds the socket (and
+            # the daemon's bind lock).
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+        # SIGKILL denies the daemon its own clean-exit pidfile removal; do it
+        # for it -- but only if the file still names the pid we just dealt
+        # with (never clobber a fresh daemon's file).
+        try:
+            if pidfile.read_text().strip() == raw:
+                pidfile.unlink()
+        except OSError:
+            pass
 
 
 class LeafClient:
@@ -147,12 +208,17 @@ class LeafClient:
     Failure semantics (spec section 6):
 
     * A call that times out while the transport is still up probes it with
-      an ``abort`` request first: any reply proves the Node event loop is
-      alive (it was merely late -- mid-pathfind, GC pause), and the leaf is
-      left running. Only a leaf that also ignores the probe is genuinely
-      stuck and gets torn down (stdio: the process is killed; socket: this
-      client disconnects, and additionally kills the daemon if it was the
-      one that spawned it).
+      a no-op ``ping`` request first: any reply -- including the leaf's
+      unknown-method error envelope, since the leaf has no ping method --
+      proves the Node event loop is alive (it was merely late --
+      mid-pathfind, GC pause), and the leaf is left running. The probe is
+      deliberately side-effect-free: it used to be an ``abort``, which on a
+      SHARED daemon cancels an in-flight actuator some other client issued.
+      Only a leaf that also ignores the probe is genuinely stuck and gets
+      torn down (stdio: the process is killed; socket: this client
+      disconnects and kills the wedged daemon -- via its Popen handle when
+      this client spawned it, else via the ``<socket_path>.pid`` file the
+      daemon writes on bind).
     * When a transport generation dies (crash, disconnect-exit, deliberate
       stop), every in-flight waiter of that generation fails immediately via
       the ``_PROC_EXIT`` sentinel.
@@ -266,7 +332,7 @@ class LeafClient:
             sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
             try:
                 sock.connect(str(path))
-                return _SocketGen(sock, spawned_daemon=spawned)
+                return _SocketGen(sock, spawned_daemon=spawned, socket_path=path)
             except OSError:
                 sock.close()
             if spawned is None and spawn_error is None:
@@ -438,8 +504,8 @@ class LeafClient:
         """The request's own timeout elapsed with no response and no exit
         sentinel. With the concurrent transport, that no longer implies the
         leaf is hung -- it may simply be late (mid-pathfind, GC pause).
-        Probe before tearing down: only a leaf that also ignores an
-        ``abort`` is genuinely stuck.
+        Probe before tearing down: only a leaf that also ignores a ``ping``
+        is genuinely stuck.
         """
         with self._lock:
             self._pending.pop(call_id, None)
@@ -450,19 +516,26 @@ class LeafClient:
             current = self._gen is gen
             crashed = current and gen.poll_dead()
             if crashed:
-                # Died without the reader's EOF cleanup having run yet; the
-                # reader will still deliver sentinels and count the failure.
+                # Died without the reader's EOF cleanup having run yet.
+                # Count the failure toward the reconnect backoff HERE:
+                # clearing self._gen means the reader's own EOF cleanup
+                # (guarded by `self._gen is gen`) will skip it, and nobody
+                # else would. The reader still delivers exit sentinels to
+                # the remaining waiters of this generation.
                 self._gen = None
+                self._record_process_failure_locked()
         if crashed:
             raise LeafError(f"mc-leaf exited while waiting for '{method}'")
         if not current:
             raise LeafTimeoutError(f"'{method}' timed out after {timeout}s")
 
-        if self._probe_abort(gen):
+        if self._probe_liveness(gen):
             # Alive and answering: it was merely late. The caller's request
-            # failed (and the probe's abort cancelled whatever the leaf was
-            # grinding on), but a healthy leaf is never torn down for one
-            # late reply -- that used to disconnect the bot mid-goal.
+            # failed but keeps grinding on the leaf (the probe is
+            # deliberately a no-op -- aborting would cancel another client's
+            # in-flight actuator on a shared daemon), and a healthy leaf is
+            # never torn down for one late reply -- that used to disconnect
+            # the bot mid-goal.
             raise LeafTimeoutError(
                 f"'{method}' timed out after {timeout}s "
                 "(leaf still responsive; left running)"
@@ -470,23 +543,27 @@ class LeafClient:
 
         # Genuinely unresponsive: the original guarantee, per transport --
         # a stuck private process is killed; over the socket this client
-        # disconnects, and a daemon it spawned itself is killed too (a
-        # wedged daemon's socket would otherwise accept doomed connections
-        # from every client forever). Either way the next call starts fresh.
+        # disconnects and kills the wedged daemon (a wedged daemon's socket
+        # would otherwise accept doomed connections from every client
+        # forever). Either way the next call starts fresh.
         with self._lock:
             if self._gen is gen:
                 self._gen = None
         gen.kill_stuck()
         raise LeafTimeoutError(
-            f"'{method}' timed out after {timeout}s and the leaf ignored an "
-            f"abort probe for {self._probe_timeout}s; leaf torn down"
+            f"'{method}' timed out after {timeout}s and the leaf ignored a "
+            f"liveness probe for {self._probe_timeout}s; leaf torn down"
         )
 
-    def _probe_abort(self, gen) -> bool:
-        """Send an ``abort`` to a suspect leaf. Any reply -- result or error
-        envelope, e.g. 'bot_not_spawned' -- proves the Node event loop is
-        alive. Returns True when it answered (or is no longer ours to
-        judge), False when it stayed silent or the transport is broken."""
+    def _probe_liveness(self, gen) -> bool:
+        """Send a no-op ``ping`` to a suspect leaf. Any reply -- result or
+        error envelope; the real leaf has no ping method and answers
+        'unknown_method' (or 'bot_not_spawned'), which is equally proof that
+        the Node event loop is alive. Deliberately side-effect-free: the
+        probe used to be an ``abort``, which on a shared daemon cancelled
+        whatever another client was mid-way through. Returns True when it
+        answered (or is no longer ours to judge), False when it stayed
+        silent or the transport is broken."""
         probe_q: queue.Queue = queue.Queue()
         with self._lock:
             if self._gen is not gen:
@@ -496,7 +573,7 @@ class LeafClient:
             self._pending[probe_id] = probe_q
             try:
                 gen.write_line(
-                    json.dumps({"id": probe_id, "method": "abort", "params": {}}))
+                    json.dumps({"id": probe_id, "method": "ping", "params": {}}))
             except (BrokenPipeError, OSError):
                 self._pending.pop(probe_id, None)
                 return False

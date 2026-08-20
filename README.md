@@ -7,7 +7,8 @@ is the brain; this repo is its hands, eyes, and reflexes.
 you (game chat) → Hermes → MCP tools → mc-leaf → Minecraft
 ```
 
-- **11 tools** — `move_to`, `mine`, `place`, `craft`, `eat`, `get_world_state`,
+- **12 tools** — `move_to`, `mine`, `place`, `craft`, `eat`, `abort` (the
+  stop button — cancels an in-flight action), `get_world_state`,
   `find_blocks`, `get_status`, and three for the failure index
 - **A reflex layer** — 10 Hz, no LLM. A creeper fuse is 1.5s; nothing that
   waits on a chat round-trip survives one
@@ -77,12 +78,14 @@ omniroute stop                       # LLM gateway
 
 The bot is owned by a daemon that outlives whatever started it, so quitting
 Hermes does **not** remove it from the world. That's deliberate: it stays
-connected so you can talk to it any time.
+connected so you can talk to it any time. The honest flip side: the reflex
+layer lives in the agent process, so while Hermes is down the bot is standing
+there with **no reflexes at all** (see Known gaps).
 
 ## Tests
 
 ```bash
-cd mc-agent && uv run pytest -q          # 152 tests
+cd mc-agent && uv run pytest -q          # 162 tests
 cd mc-leaf  && node --test test/*.test.mjs   # 83 tests
 ```
 
@@ -107,3 +110,15 @@ running one.
   but only when the caller names one. An unlabelled call is never blocked.
 - **Reflex events are pull-only.** Hermes learns the bot spent a minute
   fleeing only when it calls `get_status`.
+- **No automatic failure records.** The spec's three-strikes auto-abort is
+  gone with the old Director: three reflex firings at the same danger spot no
+  longer write a failure row by themselves. The index only learns what Hermes
+  notices (via `get_status`) and records (via `record_failure`) — a bot
+  repeatedly saved by reflex at the same spot generates no failure record
+  unless Hermes writes one.
+- **The bot outlives its own safety layer.** Reflex runs inside the MCP
+  server process, but the bot is owned by the leaf daemon, which survives the
+  agent by design. Stop Hermes (or let it crash) and the bot stands in the
+  world with no reflexes until an agent is back. The dual also holds: two MCP
+  server instances would run two reflex loops fighting over the one bot's
+  `abort`.

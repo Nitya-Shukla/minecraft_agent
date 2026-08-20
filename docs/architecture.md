@@ -36,10 +36,14 @@ this README; §4 reflex and §3's failure-index idea live on).
   backoff) keeps its full test suite. It now runs over the shared daemon's
   Unix socket by default (stdio private-process mode survives for one-off
   runs and keeps its fake-subprocess tests).
-- **The new tool surface has not yet been driven by a live Hermes** — wiring
-  it into Hermes (config block below) is the next step, and
-  `scripts/run_tool_surface_check.py` (unrun as of this writing) is the
-  live-infrastructure checkout to do first.
+- **The tool surface has been driven by a live Hermes, manually.** A live
+  Hermes session drove the tools over stdio MCP in a running world — found
+  and mined a real block, hit and diagnosed a real craft failure — and
+  `scripts/run_tool_surface_check.py` has been run against live
+  infrastructure (its first run caught a real bug: models emitting
+  namespaced ids like `minecraft:oak_log` that the leaf resolved to nothing;
+  fixed in the leaf). Both were manual checkouts, not automated tests:
+  nothing re-runs them.
 
 ## Layout
 
@@ -79,6 +83,7 @@ inventory delta):
 
 | Tool | Returns |
 |---|---|
+| `abort` | THE STOP BUTTON: cancels the bot's in-flight action (a running `move_to`/`mine` resolves promptly with `aborted: true`). Returns the leaf's honest `{aborted, was_active}`. Takes no `approach` label and is never gated on the failure index — a stop button that can be refused is not a stop button. |
 | `get_status` | slim: `hp`, `hunger`, `position` (each `"unknown"` on a dead leaf) and `reflex_events` — what the safety layer did while Hermes wasn't looking. No goal/episode state: there are no goals here. |
 
 **Failure index:**
@@ -202,12 +207,13 @@ mcp_servers:
     # actuators' own leaf timeout); leave Hermes' default 120s tool timeout.
 ```
 
-Hermes spawns the process, discovers the eleven tools automatically, and can
+Hermes spawns the process, discovers the twelve tools automatically, and can
 then be asked in chat to play: it reads the world with
 `get_world_state`/`find_blocks`, acts with the actuators (labeling an
-`approach` when pursuing a goal that has failed before), records dead ends
-with `record_failure`, and checks `get_status` for what the reflex layer did
-in between.
+`approach` when pursuing a goal that has failed before), cancels an in-flight
+action with `abort` when the user says stop, records dead ends with
+`record_failure`, and checks `get_status` for what the reflex layer did in
+between.
 
 ## Minecraft chat: one bot that acts AND talks
 
@@ -311,18 +317,34 @@ cd mc-agent && uv run python scripts/run_tool_surface_check.py
 ```
 
 It uses a throwaway database (never `~/.mc-agent/memory.db`) and needs the
-Paper server + OmniRoute running. **As of this writing it has not been run**
-— it replaced the old Director-driven smoke test in the same change that
-deleted the Director, and is correct by inspection only until someone runs it.
+Paper server + OmniRoute running. It has been run against live
+infrastructure — its first run caught a real bug (namespaced ids like
+`minecraft:oak_log` resolving to nothing in the leaf's registry lookup, since
+fixed) — but it is a manual checkout: nothing runs it automatically.
 
 ## Known gaps
 
 Honest list of what still isn't done or proven:
 
-- **Nothing here has been driven by a live Hermes yet.** The tool surface is
-  tested through the real MCP handlers in-process, but no external MCP client
-  has spoken to it over stdio since the rewrite. The
-  `run_tool_surface_check.py` script is likewise unrun.
+- **Live-driving is manual and unrepeated.** A live Hermes session has
+  driven the tool surface over stdio MCP in a real world (mined a real
+  block, hit a real craft failure), and `run_tool_surface_check.py` has been
+  run against live infrastructure. But both are one-off manual checkouts —
+  nothing re-runs them, so regressions in the live path surface only when a
+  human plays again.
+- **The spec §4 three-strikes auto-abort no longer exists.** The deleted
+  Director used to mark an episode aborted and write a failure row after
+  three firings of the same reflex trigger, with no LLM in the loop. Now a
+  failure is recorded only when Hermes notices (via `get_status`) and calls
+  `record_failure` — which is precisely the state §4 was written to prevent:
+  a bot repeatedly saved by reflex at the same danger spot generates no
+  failure record unless Hermes writes one.
+- **The bot outlives its own safety layer.** Reflex runs in the MCP server
+  process; the bot is owned by the shared leaf daemon, which deliberately
+  survives its clients. Stop Hermes (or let it crash) and the bot stands in
+  the world with no reflexes at all until an agent process is back. The dual
+  is also true: two MCP server instances would run two reflex loops fighting
+  over the one bot's `abort`.
 - **The hard block is label-dependent** (see above). This is a documented
   design property, not an oversight — but it means the failure index only
   constrains an agent that cooperates by labeling.

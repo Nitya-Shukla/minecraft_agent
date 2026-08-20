@@ -584,3 +584,45 @@ test('craft failure diagnostics are honest against the real server: table found,
     proc.kill()
   }
 })
+
+test('MC_USERNAME reaches the live login: the daemon announces ready with that name', async () => {
+  // Regression for the phantom-config bug: the daemon used to ignore
+  // MC_HOST/MC_PORT/MC_USERNAME entirely (only the plugin's test fake
+  // honoured them), so anyone following the docs silently connected as
+  // mc_agent on 25565. This logs a REAL bot in under a distinct throwaway
+  // username -- never mc_agent, so it cannot kick the shared production bot
+  // -- on a private temp socket, and reads the daemon's ready push, whose
+  // username comes from the server-confirmed login.
+  const os = await import('node:os')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const net = await import('node:net')
+  const readline = await import('node:readline')
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mcleaf-user-'))
+  const socketPath = path.join(tmp, 'user.sock')
+  const proc = spawn('node', ['index.mjs', '--socket', socketPath], {
+    cwd: import.meta.dirname + '/..',
+    env: { ...process.env, MC_USERNAME: 'mc_agent_envit' },
+  })
+  try {
+    // Wait for the socket to appear (bound before login), then for ready.
+    const deadline = Date.now() + 15000
+    while (!fs.existsSync(socketPath) && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 50))
+    assert.ok(fs.existsSync(socketPath), 'daemon never bound its socket')
+
+    const ready = await new Promise((resolve, reject) => {
+      const sock = net.connect(socketPath)
+      sock.on('error', reject)
+      readline.createInterface({ input: sock }).on('line', (line) => {
+        const msg = JSON.parse(line)
+        if (msg.event === 'ready') { sock.destroy(); resolve(msg) }
+      })
+      setTimeout(() => { sock.destroy(); reject(new Error('no ready push')) }, 20000)
+    })
+    assert.strictEqual(ready.username, 'mc_agent_envit')
+  } finally {
+    proc.kill()
+  }
+})

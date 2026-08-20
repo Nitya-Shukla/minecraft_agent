@@ -15,11 +15,15 @@
 // Pushes carry NO `id` and always have an `event` key, so a client
 // discriminates on key presence alone. Request ids are per-connection.
 //
-// Lifecycle: the bot connects once when the daemon starts and survives all
-// clients disconnecting. On bot disconnect/kick/error the daemon exits
-// non-zero (clients own restart/backoff), same contract as bot.mjs. The
-// socket file is removed on exit; a stale file (nothing listening) is taken
-// over at startup, but a LIVE daemon on the path makes startup fail loudly.
+// Lifecycle: in production (index.mjs startDaemon) the socket is bound FIRST
+// and the bot connects only afterwards, so a spawn race is settled before
+// any Minecraft login begins -- a race loser that had already started a
+// duplicate-username login would kick the winner's freshly-joined bot. The
+// bot then survives all clients disconnecting. On bot disconnect/kick/error
+// the daemon exits non-zero (clients own restart/backoff), same contract as
+// bot.mjs. The socket file and pidfile are removed on exit; a stale file
+// (nothing listening) is taken over at startup, but a LIVE daemon on the
+// path makes startup fail loudly.
 import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -47,15 +51,19 @@ export function resolveSocketPath(argv = process.argv.slice(2), env = process.en
   return null
 }
 
+// The bot may be attached at construction (tests, stdio-style wiring) or
+// later via attachBot() (production: bind the socket first, log in after).
 export function createDaemon({
-  bot,
+  bot = null,
   isReady,
   socketPath,
   methods = primitives,
   onFatal = () => {},
   log = (...args) => console.error('mc-leaf:', ...args),
 }) {
+  let currentBot = null
   const clients = new Set() // { socket, subs: Set<eventName> }
+  const pidPath = socketPath + '.pid'
 
   // A write to a client that vanished mid-request must be swallowed, never
   // thrown or crashed on -- one client's death cannot disturb the others.
@@ -90,8 +98,11 @@ export function createDaemon({
 
     // Same dispatch as stdio mode (concurrent, out-of-order responses), one
     // instance per connection so request ids are naturally per-connection.
+    // getBot (not a captured value): a connection accepted in the window
+    // between bind and attachBot() must see the bot once it exists.
     const rl = attachRpc({
-      bot,
+      bot: currentBot,
+      getBot: () => currentBot,
       isReady,
       input: socket,
       output: { write: (s) => { try { if (!socket.destroyed && socket.writable) socket.write(s) } catch {} } },
@@ -102,50 +113,142 @@ export function createDaemon({
     // (ECONNRESET/EPIPE) would take down the whole daemon without this.
     rl.on('error', () => {})
 
-    if (isReady()) pushTo(conn, { event: 'ready', username: bot.username })
+    if (isReady() && currentBot) pushTo(conn, { event: 'ready', username: currentBot.username })
   })
   server.on('error', () => {}) // post-listen errors must not crash the daemon
 
-  // ready: to each client on connect when already spawned (above), otherwise
-  // broadcast once at first spawn. mineflayer re-emits spawn on
-  // respawn-after-death; that must not produce a second ready.
-  let announced = isReady()
-  bot.on('spawn', () => {
-    if (announced) return
-    announced = true
-    broadcast({ event: 'ready', username: bot.username })
-  })
+  // --- ownership: never unlink a path you no longer own ---
+  // Another daemon may legitimately take the path over (e.g. after this one
+  // is wedged and killed, or lost a race it did not notice losing). Unlinking
+  // by path regardless of ownership would then orphan the CURRENT owner:
+  // record the inode we bound and skip the unlink when the path's inode
+  // differs. Same rule for the pidfile, by comparing its pid to our own.
+  // (stat-then-unlink is itself a tiny window; the takeover lock below makes
+  // a concurrent takeover during cleanup effectively impossible.)
+  let boundIno = null
+  const ownsSocketPath = () => {
+    if (boundIno === null) return false // never bound: nothing here is ours
+    try { return fs.statSync(socketPath).ino === boundIno } catch { return false }
+  }
+  const unlinkSocket = () => {
+    if (!ownsSocketPath()) return
+    try { fs.unlinkSync(socketPath) } catch {}
+  }
+  const unlinkPidfile = () => {
+    if (boundIno === null) return
+    try {
+      if (Number.parseInt(fs.readFileSync(pidPath, 'utf8'), 10) === process.pid) fs.unlinkSync(pidPath)
+    } catch {}
+  }
 
-  // chat: pushed only to subscribers, never the bot's own lines (a client
-  // would feed them back to the LLM and the loop would chat with itself).
-  bot.on('chat', (username, message) => {
-    if (username === bot.username) return
-    broadcast(
-      { event: 'chat', username, message, timestamp: Date.now() / 1000 },
-      (conn) => conn.subs.has('chat')
-    )
-  })
+  // Node itself unlinks a pipe server's bound path -- synchronously, inside
+  // handle.close(), by NAME, regardless of who owns the path by then. So a
+  // bare server.close() after a takeover would delete the current owner's
+  // socket. When we no longer own the path, shield whatever is there across
+  // the close (rename away, close, rename back).
+  const closeServer = (cb) => {
+    let shield = null
+    // Only a server that actually listened can unlink anything on close; a
+    // race loser that never bound must not disturb the winner's live socket
+    // even for the instant a shield-rename would take.
+    if (server.listening && !ownsSocketPath() && fs.existsSync(socketPath)) {
+      shield = `${socketPath}.shield.${process.pid}`
+      try { fs.renameSync(socketPath, shield) } catch { shield = null }
+    }
+    try {
+      server.close(cb)
+    } finally {
+      if (shield) { try { fs.renameSync(shield, socketPath) } catch {} }
+    }
+  }
 
-  const unlinkSocket = () => { try { fs.unlinkSync(socketPath) } catch {} }
+  // --- takeover lock: serialise probe -> unlink -> bind ---
+  // Two daemons racing over a stale socket file could otherwise interleave
+  // that sequence (both probe nothing-listening, both unlink, both bind),
+  // with the second unlink silently removing the first daemon's just-bound
+  // socket. The lock is a Linux abstract-namespace socket (leading NUL):
+  // bind is atomic and exclusive, and the kernel releases it on ANY process
+  // death, so a crashed daemon can never wedge the next one. It is held for
+  // the daemon's lifetime: while held, the socket path can only change hands
+  // through this daemon's own cleanup. On platforms without abstract sockets
+  // we log and proceed unlocked (the inode ownership guard still applies).
+  let lockServer = null
+  const acquireLock = () =>
+    new Promise((resolve, reject) => {
+      const s = net.createServer()
+      s.on('error', () => {}) // never crash the daemon post-acquire
+      s.once('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+          reject(new Error(
+            `socket ${socketPath} is in use: another mc-leaf daemon is starting or already listening`
+          ))
+        } else {
+          log(`takeover lock unavailable (${err.code}); continuing without it`)
+          resolve()
+        }
+      })
+      s.listen(`\0mc-leaf${socketPath}.lock`, () => {
+        lockServer = s
+        s.unref()
+        resolve()
+      })
+    })
+  const releaseLock = () =>
+    new Promise((resolve) => {
+      if (!lockServer) return resolve()
+      const s = lockServer
+      lockServer = null
+      s.close(() => resolve())
+    })
+
+  const attachBot = (b) => {
+    currentBot = b
+    // ready: to each client on connect when already spawned (in the
+    // connection handler), otherwise broadcast once at first spawn.
+    // mineflayer re-emits spawn on respawn-after-death; that must not
+    // produce a second ready.
+    let announced = isReady()
+    b.on('spawn', () => {
+      if (announced) return
+      announced = true
+      broadcast({ event: 'ready', username: b.username })
+    })
+
+    // chat: pushed only to subscribers, never the bot's own lines (a client
+    // would feed them back to the LLM and the loop would chat with itself).
+    b.on('chat', (username, message) => {
+      if (username === b.username) return
+      broadcast(
+        { event: 'chat', username, message, timestamp: Date.now() / 1000 },
+        (conn) => conn.subs.has('chat')
+      )
+    })
+
+    // Bot death kills the daemon (see fatal below).
+    b.on('kicked', (reason) => fatal(`kicked: ${JSON.stringify(reason)}`))
+    b.on('end', (reason) => fatal(`disconnected: ${reason}`))
+    b.on('error', (err) => fatal(`connection error: ${err.message}`))
+  }
+  if (bot) attachBot(bot)
 
   // Bot death kills the daemon: disconnect every client (they see EOF and own
-  // the restart/backoff), stop listening, remove the socket file, then hand
-  // control to onFatal -- process.exit(1) in production, same as bot.mjs.
-  // In daemon mode makeBot's own exit-on-death wiring usually fires first;
-  // this path guarantees the contract regardless of handler order.
+  // the restart/backoff), stop listening, remove the socket file and pidfile
+  // (if still ours), then hand control to onFatal -- process.exit(1) in
+  // production, same as bot.mjs. In daemon mode makeBot's own exit-on-death
+  // wiring usually fires first; this path guarantees the contract regardless
+  // of handler order.
   let dead = false
   const fatal = (why) => {
     if (dead) return
     dead = true
     log('bot fatal:', why)
     for (const conn of clients) conn.socket.destroy()
-    server.close()
+    unlinkPidfile()
     unlinkSocket()
+    closeServer()
+    releaseLock()
     onFatal(why)
   }
-  bot.on('kicked', (reason) => fatal(`kicked: ${JSON.stringify(reason)}`))
-  bot.on('end', (reason) => fatal(`disconnected: ${reason}`))
-  bot.on('error', (err) => fatal(`connection error: ${err.message}`))
 
   const bindOnce = () =>
     new Promise((resolve, reject) => {
@@ -159,7 +262,8 @@ export function createDaemon({
 
   // Is anything actually listening on the path? Distinguishes a live daemon
   // (connect succeeds -> refuse to start) from a stale file left by a crash
-  // (connect fails -> remove it and bind).
+  // (connect fails -> remove it and bind). Kept even with the takeover lock:
+  // a daemon from before the lock existed holds only the socket, not the lock.
   const somethingListening = () =>
     new Promise((resolve) => {
       const probe = net.connect(socketPath)
@@ -169,33 +273,52 @@ export function createDaemon({
 
   async function listen() {
     fs.mkdirSync(path.dirname(socketPath), { recursive: true })
+    await acquireLock()
     try {
-      await bindOnce()
-    } catch (err) {
-      if (err.code !== 'EADDRINUSE') throw err
-      if (await somethingListening()) {
-        throw new Error(
-          `socket ${socketPath} is in use: another mc-leaf daemon is already listening`
-        )
+      try {
+        await bindOnce()
+      } catch (err) {
+        if (err.code !== 'EADDRINUSE') throw err
+        if (await somethingListening()) {
+          throw new Error(
+            `socket ${socketPath} is in use: another mc-leaf daemon is already listening`
+          )
+        }
+        // Provably stale: we hold the takeover lock and nothing answered the
+        // probe, so this leftover cannot be (or become) a live daemon's socket.
+        try { fs.unlinkSync(socketPath) } catch {}
+        await bindOnce()
       }
-      unlinkSocket() // stale leftover: nothing is listening, take the path over
-      await bindOnce()
+      boundIno = fs.statSync(socketPath).ino
+      // The pidfile is the kill switch for a WEDGED daemon (accepts
+      // connections, answers nothing): any client can read the pid and
+      // SIGKILL it. Written only after a successful bind, removed by the
+      // same cleanup paths as the socket.
+      fs.writeFileSync(pidPath, `${process.pid}\n`)
+    } catch (err) {
+      await releaseLock()
+      throw err
     }
   }
 
   function close() {
     return new Promise((resolve) => {
       for (const conn of clients) conn.socket.destroy()
-      server.close(() => resolve())
+      unlinkPidfile()
       unlinkSocket()
+      // The lock is released only after the server is fully closed, so the
+      // path cannot change hands mid-close.
+      closeServer(() => releaseLock().then(resolve))
     })
   }
 
   // For process-exit hooks, where nothing async can run any more.
   function cleanupSync() {
     for (const conn of clients) conn.socket.destroy()
+    if (lockServer) { try { lockServer.close() } catch {} lockServer = null }
+    unlinkPidfile()
     unlinkSocket()
   }
 
-  return { server, listen, close, cleanupSync }
+  return { server, listen, close, cleanupSync, attachBot }
 }

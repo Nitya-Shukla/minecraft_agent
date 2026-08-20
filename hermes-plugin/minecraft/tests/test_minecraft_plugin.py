@@ -179,6 +179,19 @@ class TestInboundDispatch(CleanEnvTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.source.chat_id, "minecraft")
         self.assertEqual(event.source.chat_type, "group")
 
+    async def test_message_ids_are_unique_within_one_millisecond(self):
+        """message_id used to be str(int(time.time()*1000)): two chat lines
+        arriving in the same millisecond got the SAME id, and downstream
+        dedup/reply plumbing keyed on it silently collapsed them."""
+        for i in range(5):
+            await self.adapter._handle_daemon_line(json.dumps({
+                "event": "chat", "username": "glitchxx0",
+                "message": f"hermes msg {i}", "timestamp": 1787164341.3,
+            }))
+        self.assertEqual(len(self.events), 5)
+        ids = [e.message_id for e in self.events]
+        self.assertEqual(len(set(ids)), 5, f"colliding message_ids: {ids}")
+
     async def test_chat_without_prefix_ignored(self):
         await self.adapter._handle_daemon_line(json.dumps({
             "event": "chat", "username": "glitchxx0",

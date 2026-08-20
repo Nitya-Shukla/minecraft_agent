@@ -99,7 +99,7 @@ stop_leaf() {
   local pid; pid="$(leaf_pid)"
   [ -z "$pid" ] && { dim "leaf not running"; return; }
   kill "$pid" 2>/dev/null
-  rm -f "$LEAF_SOCKET"
+  rm -f "$LEAF_SOCKET" "$LEAF_SOCKET.pid"
   green "leaf stopped (bot left the game)"
 }
 
@@ -120,6 +120,9 @@ case "${1:-status}" in
     # Paper must accept connections before the bot tries to log in, otherwise
     # the daemon exits and the client backs off for a few seconds.
     for _ in $(seq 60); do port_open 25565 && break; sleep 1; done
+    # OmniRoute must be answering before Hermes takes its first message, or
+    # that first turn fails against a gateway that is still starting up.
+    for _ in $(seq 30); do port_open 20128 && break; sleep 1; done
     start_hermes
     echo; do_status
     ;;

@@ -275,3 +275,36 @@ def test_explain_failure_can_narrow_to_one_approach(tmp_path):
     aggregate = explain_failure(conn, "get_iron_gear")
     assert aggregate["times_seen"] == HARD_BLOCK_THRESHOLD + 1
     assert aggregate["hard_blocked"] is True
+# Concurrency: tool calls can genuinely overlap now that MCP dispatch runs in
+# worker threads, so two record_failure calls for the same pair may race. The
+# SELECT-then-INSERT/UPDATE inside record_failure must be serialized or two
+# racers both miss the SELECT and insert duplicate rows — splitting the count
+# across rows and silently deferring the hard block.
+# ---------------------------------------------------------------------------
+
+def test_concurrent_record_failure_never_duplicates_the_row(tmp_path):
+    import threading
+
+    conn = _conn(tmp_path)
+    n = 16
+    barrier = threading.Barrier(n)
+    errors: list = []
+
+    def worker() -> None:
+        barrier.wait()
+        try:
+            record_failure(conn, "get_wood", "mine_east_block_for_wood",
+                           cause="raced", evidence={})
+        except Exception as exc:  # pragma: no cover - reported via assert
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors, f"concurrent record_failure raised: {errors}"
+    blockers = lookup_blockers(conn, "get_wood")
+    assert len(blockers) == 1, f"duplicate failure rows: {blockers}"
+    assert blockers[0]["times_seen"] == n

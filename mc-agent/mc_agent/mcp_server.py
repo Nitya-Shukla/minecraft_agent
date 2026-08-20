@@ -25,6 +25,7 @@ hard-block refusal is NOT an error: it is a structured answer
 ({executed: false, blocked: true, prior_failures: [...]}).
 """
 
+import asyncio
 import json
 from dataclasses import dataclass
 from sqlite3 import Connection
@@ -138,6 +139,15 @@ def craft(deps, item: str, count: int, approach: str | None = None) -> dict:
 
 def eat(deps, approach: str | None = None) -> dict:
     return _actuate(deps, "eat", {}, approach)
+
+
+def abort(deps) -> dict:
+    """The stop button: cancel whatever the leaf is doing right now (an
+    in-flight move_to/mine resolves promptly with aborted:true). Deliberately
+    NOT an _actuate pass-through: it takes no approach label and is never
+    gated on the failure index — a stop button that can be refused is not a
+    stop button. Uses the short timeout for the same reason."""
+    return deps.leaf.call("abort", {}, timeout=config.WORLD_STATE_TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +379,19 @@ _TOOL_DEFINITIONS = [
         },
     ),
     Tool(
+        name="abort",
+        description=(
+            "STOP: cancel the bot's in-flight action immediately (a running "
+            "move_to or mine resolves promptly with aborted:true; that "
+            "caller sees the honest partial result). Use this when the user "
+            "says stop, or to preempt an action you no longer want. Returns "
+            "the leaf's honest {aborted: true, was_active: bool} — "
+            "was_active false means nothing was running. Never refused by "
+            "the failure index."
+        ),
+        inputSchema={"type": "object", "properties": {}},
+    ),
+    Tool(
         name="get_status",
         description=(
             "Slim status check: hp, hunger, position, and reflex_events — the "
@@ -472,6 +495,7 @@ def build_server(deps: ToolDeps) -> Server:
         "place": place,
         "craft": craft,
         "eat": eat,
+        "abort": abort,
         "get_world_state": get_world_state,
         "find_blocks": find_blocks,
         "get_status": get_status,
@@ -496,8 +520,20 @@ def build_server(deps: ToolDeps) -> Server:
         # downstream failure (dead leaf, dead LLM gateway during signature
         # normalization) all become an is_error CallToolResult carrying a
         # readable reason.
+        #
+        # Dispatch runs OFF the event loop (asyncio.to_thread): every leaf
+        # call is a blocking queue.get (a move_to across real terrain can
+        # legitimately take 60s) and signature normalization is a blocking
+        # HTTP call. Run synchronously, one slow actuator froze the whole
+        # server — no concurrent get_status, no tools/list, and no way for
+        # Hermes to `abort` its own action when the user says stop.
+        # Everything _dispatch reaches is thread-safe for overlapping calls:
+        # LeafClient is explicitly multi-thread-safe (per-request response
+        # slots), the sqlite connection is opened check_same_thread=False on
+        # a serialized-mode SQLite, record_failure's read-modify-write is
+        # serialized by its own lock, and ReflexEventLog locks internally.
         try:
-            result = _dispatch(params.name, params.arguments or {})
+            result = await asyncio.to_thread(_dispatch, params.name, params.arguments or {})
             text = json.dumps(result)
         except Exception as exc:  # noqa: BLE001 - deliberately broad, see comment above
             return CallToolResult(

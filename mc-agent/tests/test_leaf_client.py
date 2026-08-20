@@ -29,7 +29,7 @@ FAKE_LEAF = textwrap.dedent("""
             sys.stdout.flush()
     def handle(msg):
         if frozen.is_set():
-            return  # genuinely unresponsive: answers NOTHING, not even abort
+            return  # genuinely unresponsive: answers NOTHING, not even a probe
         if msg["method"] == "hang_hard":
             frozen.set()
             return
@@ -87,10 +87,10 @@ def test_crash_raises_leaf_error_and_respawns(fake_leaf_dir):
 
 def test_timeout_on_genuinely_stuck_process_tears_it_down_and_respawns(fake_leaf_dir):
     """The original guarantee, kept with a new mechanism: a process that is
-    GENUINELY unresponsive (answers nothing, not even the abort probe) is
+    GENUINELY unresponsive (answers nothing, not even the liveness probe) is
     torn down on timeout and a fresh one is spawned on the next call. The
     fake's "hang_hard" freezes the whole process: no reply to the request,
-    no reply to the follow-up abort probe.
+    no reply to the follow-up liveness probe.
     """
     leaf_dir, script = fake_leaf_dir
     client = LeafClient(leaf_dir, command=[sys.executable, str(script)],
@@ -116,7 +116,7 @@ def test_timeout_on_responsive_process_leaves_it_alive(fake_leaf_dir):
     """Review issue 4: with the concurrent transport, "timeout" no longer
     implies "hung" -- a reflex get_world_state arriving 0.1s late because
     Node was mid-pathfind or in GC must NOT kill the leaf and disconnect
-    the bot mid-goal. The fake's "slow" process still answers the abort
+    the bot mid-goal. The fake's "slow" process still answers the liveness
     probe immediately, proving it is healthy; the call still times out for
     its caller, but the process survives and is reused.
     """
@@ -504,3 +504,28 @@ def test_timeout_does_not_kill_a_process_respawned_by_another_thread(fake_leaf_d
     assert fresh_proc.poll() is None, "timeout cleanup killed a process it did not own"
     assert client.call("echo", {"n": 2}, timeout=5) == {"echo": {"n": 2}}
     client.stop()
+
+def test_crash_detected_by_the_timeout_path_still_counts_toward_backoff(tmp_path):
+    """White-box regression: _handle_call_timeout's crashed branch nulls
+    self._gen, which makes the reader thread's EOF cleanup (guarded by
+    `self._gen is gen`) skip _record_process_failure_locked() -- so a crash
+    detected via a timed-out call was forgiven one backoff rung. The branch
+    must count the failure itself."""
+    class DeadGen:
+        def poll_dead(self):
+            return True
+
+        def teardown(self):
+            pass
+
+    client = LeafClient(tmp_path, command=[sys.executable, "-c", "pass"])
+    gen = DeadGen()
+    client._gen = gen
+
+    with pytest.raises(LeafError, match="exited"):
+        client._handle_call_timeout("move_to", 1.0, call_id=1, gen=gen)
+
+    assert client._gen is None
+    assert client._spawn_failures == 1, (
+        "a crash observed by the timeout path was not counted toward backoff"
+    )

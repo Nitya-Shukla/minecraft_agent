@@ -1,13 +1,30 @@
 # mc-agent/mc_agent/memory/failures.py
 import json
+import threading
 import time
 import sqlite3
 
 HARD_BLOCK_THRESHOLD = 3
 
+# record_failure is a SELECT-then-INSERT/UPDATE and MCP tool calls now run in
+# worker threads that genuinely overlap: two concurrent record_failure calls
+# for the same (goal, approach) pair could both miss the SELECT and insert
+# duplicate rows, splitting times_seen across rows and silently deferring the
+# hard block. SQLite serialized mode makes each *statement* thread-safe but
+# not this multi-statement read-modify-write; the schema has no unique index
+# on the pair (and a live DB may hold rows we must not migrate under), so the
+# atomicity is provided here instead.
+_record_lock = threading.Lock()
+
 
 def record_failure(conn: sqlite3.Connection, goal_signature: str, approach_signature: str,
                     cause: str, evidence: dict) -> None:
+    with _record_lock:
+        _record_failure_locked(conn, goal_signature, approach_signature, cause, evidence)
+
+
+def _record_failure_locked(conn: sqlite3.Connection, goal_signature: str,
+                           approach_signature: str, cause: str, evidence: dict) -> None:
     row = conn.execute(
         "SELECT id FROM failures WHERE goal_signature=? AND approach_signature=?",
         (goal_signature, approach_signature),

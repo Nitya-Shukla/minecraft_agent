@@ -118,3 +118,40 @@ def test_leaf_client_close_exists_and_latches():
     """The latch itself is tested in test_leaf_client.py; here we only guard
     that the real LeafClient still exposes it (main() depends on it)."""
     assert callable(getattr(LeafClient, "close", None))
+
+
+def test_build_deps_survives_a_leaf_that_cannot_start(tmp_path, monkeypatch):
+    """Spec section 6 promises auto-reconnect with backoff for 'Minecraft
+    server down' -- but a LeafError out of leaf.start() used to kill main()
+    outright, so starting Hermes before Paper left the Minecraft tools absent
+    until someone restarted the gateway. Startup must catch the failure, log
+    it, and serve anyway: call() reconnects with backoff on demand."""
+    from mc_agent.leaf_client import LeafError
+
+    class DownLeaf:
+        def __init__(self, *args, **kwargs):
+            self._socket_path = kwargs.get("socket_path")
+
+        def start(self):
+            raise LeafError("could not connect to mc-leaf daemon within 10.0s")
+
+        def call(self, *args, **kwargs):
+            raise LeafError("leaf down, retrying in 4.0s")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(entrypoint, "LeafClient", DownLeaf)
+    deps, leaf, runner = entrypoint.build_deps(
+        db_path=tmp_path / "memory.db", start_leaf=True
+    )
+    try:
+        assert isinstance(leaf, DownLeaf)
+        # The tool surface still builds and serves over the down leaf...
+        server = entrypoint.build_server(deps)
+        assert server.get_request_handler("tools/call") is not None
+        # ...and the safety layer is ticking regardless (its calls fail fast
+        # against the backoff until the daemon comes up).
+        assert runner.is_alive()
+    finally:
+        runner._shutdown_for_tests()

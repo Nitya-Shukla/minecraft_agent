@@ -70,6 +70,7 @@ servers.
 """
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -302,6 +303,10 @@ class MinecraftAdapter(BasePlatformAdapter):
         # Per-connection request ids and in-flight response futures.
         self._next_id = 1
         self._pending: Dict[int, asyncio.Future] = {}
+        # message_id source: a millisecond timestamp ALONE collides for two
+        # messages in the same millisecond (chat bursts do that), so a
+        # process-lifetime sequence number is appended to keep ids unique.
+        self._msg_seq = itertools.count(1)
         # Handle of a daemon WE spawned, kept only to reap it if it exits
         # (it is detached and shared: never killed by this adapter).
         self._spawned_daemon: Optional[subprocess.Popen] = None
@@ -309,6 +314,12 @@ class MinecraftAdapter(BasePlatformAdapter):
     @property
     def name(self) -> str:
         return "Minecraft"
+
+    def _next_message_id(self) -> str:
+        """Unique per message: wall-clock millisecond for humans reading
+        logs, sequence number for uniqueness (two chat lines in the same
+        millisecond must never share an id)."""
+        return f"{int(time.time() * 1000)}-{next(self._msg_seq)}"
 
     # ── Connection lifecycle ──────────────────────────────────────────────
 
@@ -665,7 +676,7 @@ class MinecraftAdapter(BasePlatformAdapter):
             text=text,
             message_type=MessageType.TEXT,
             source=source,
-            message_id=str(int(time.time() * 1000)),
+            message_id=self._next_message_id(),
             timestamp=timestamp,
         )
         await self.handle_message(event)
@@ -720,7 +731,7 @@ class MinecraftAdapter(BasePlatformAdapter):
             self._pending.pop(rid, None)
         if "error" in response:
             return SendResult(success=False, error=str(response["error"]), retryable=True)
-        return SendResult(success=True, message_id=str(int(time.time() * 1000)))
+        return SendResult(success=True, message_id=self._next_message_id())
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Minecraft chat has no typing indicator — no-op."""

@@ -9,6 +9,7 @@ product, not an implementation detail.
 
 import asyncio
 import json
+import threading
 
 import pytest
 
@@ -26,7 +27,7 @@ EXPECTED_TOOLS = {
     # perception
     "get_world_state", "find_blocks",
     # safety/state
-    "get_status",
+    "get_status", "abort",
     # failure index
     "record_failure", "explain_failure", "is_blocked",
 }
@@ -69,6 +70,7 @@ class FakeLeaf:
             "place": {"placed": True},
             "craft": {"crafted": 4, "item": "oak_planks"},
             "eat": {"ate": False, "reason": "no food in inventory"},
+            "abort": {"aborted": True, "was_active": True},
         }
 
     def call(self, method, params, timeout=10.0):
@@ -244,6 +246,81 @@ def test_get_status_degrades_to_unknown_on_a_dead_leaf(tmp_path):
     assert payload["hunger"] == "unknown"
     assert payload["position"] == "unknown"
     assert payload["reflex_events"] == []
+
+
+# ---------------------------------------------------------------------------
+# abort: the stop button (finding: no way to stop an in-flight action)
+# ---------------------------------------------------------------------------
+
+def test_abort_passes_through_the_leaf_result_verbatim(tmp_path):
+    deps = _deps(tmp_path)
+    payload = _payload(_call(deps, "abort", {}))
+    assert payload == deps.leaf.results["abort"]
+    assert deps.leaf.method_calls("abort") == [("abort", {})]
+
+
+def test_abort_uses_the_short_timeout_not_the_action_one(tmp_path):
+    """A stop button that waits out a 60s action budget is not a stop button."""
+    from mc_agent import config
+    deps = _deps(tmp_path)
+    _call(deps, "abort", {})
+    (_m, _p, timeout) = deps.leaf.calls[0]
+    assert timeout == config.WORLD_STATE_TIMEOUT
+
+
+def test_abort_takes_no_approach_label_so_it_can_never_be_refused(tmp_path):
+    """The stop button must never be gated behind the failure index."""
+    tool = next(t for t in mcp_server._TOOL_DEFINITIONS if t.name == "abort")
+    assert "approach" not in tool.input_schema.get("properties", {})
+    # Even with everything hard-blocked, abort reaches the leaf.
+    deps = _deps(tmp_path)
+    _hard_block(deps)
+    payload = _payload(_call(deps, "abort", {}))
+    assert payload == deps.leaf.results["abort"]
+
+
+# ---------------------------------------------------------------------------
+# Concurrency: a slow tool call must not freeze the whole event loop
+# ---------------------------------------------------------------------------
+
+def test_a_slow_tool_call_does_not_block_a_concurrent_one(tmp_path):
+    """Finding: on_call_tool used to run _dispatch synchronously, so one 60s
+    move_to froze the asyncio loop — no get_status, no tools/list, and no way
+    for Hermes to abort its own action. Dispatch now runs in a worker thread;
+    this proves two tools/call requests genuinely overlap: the fast one
+    (abort — the 'hermes stop' path) completes while the slow one is still
+    blocked inside its leaf call."""
+    slow_started = threading.Event()
+    release = threading.Event()
+
+    class BlockingLeaf(FakeLeaf):
+        def call(self, method, params, timeout=10.0):
+            if method == "move_to":
+                slow_started.set()
+                assert release.wait(timeout=10), "slow call was never released"
+            return super().call(method, params, timeout)
+
+    deps = _deps(tmp_path, leaf=BlockingLeaf())
+    server = mcp_server.build_server(deps)
+    entry = server.get_request_handler("tools/call")
+
+    async def scenario():
+        slow = asyncio.create_task(entry.handler(
+            _fake_ctx("tools/call"),
+            CallToolRequestParams(name="move_to",
+                                  arguments={"x": 1, "y": 64, "z": 1}),
+        ))
+        # Wait (off the loop) until move_to is provably blocked mid-leaf-call.
+        assert await asyncio.to_thread(slow_started.wait, 10)
+        fast = await entry.handler(
+            _fake_ctx("tools/call"), CallToolRequestParams(name="abort", arguments={}))
+        assert not slow.done(), "the calls serialised: the loop was blocked"
+        release.set()
+        return fast, await slow
+
+    fast, slow_result = asyncio.run(scenario())
+    assert _payload(fast) == deps.leaf.results["abort"]
+    assert _payload(slow_result) == deps.leaf.results["move_to"]
 
 
 # ---------------------------------------------------------------------------

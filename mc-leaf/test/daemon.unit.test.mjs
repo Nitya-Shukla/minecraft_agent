@@ -17,6 +17,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { createDaemon, resolveSocketPath, DEFAULT_SOCKET_PATH } from '../daemon.mjs'
+import { startDaemon } from '../index.mjs'
 
 // Unix socket paths are limited to ~108 bytes, so sockets live in a short
 // mkdtemp under os.tmpdir(), never under a deep repo path.
@@ -348,4 +349,177 @@ test('resolveSocketPath: MC_LEAF_SOCKET alone enables daemon mode; nothing set m
 
 test('the default socket path is ~/.mc-agent/leaf.sock', () => {
   assert.strictEqual(DEFAULT_SOCKET_PATH, path.join(os.homedir(), '.mc-agent', 'leaf.sock'))
+})
+
+// --- startup order: bind the socket BEFORE any Minecraft login ---
+// On a cold start both clients can spawn a daemon within the same second.
+// The socket bind is the arbiter of that race, so it must happen before
+// makeBot() opens a Minecraft connection: a loser that has already begun a
+// duplicate-username login would kick the winner's freshly-joined bot.
+
+test('daemon startup binds the socket before creating the bot', async () => {
+  const socketPath = freshSocketPath()
+  const order = []
+  const { daemon, bot } = await startDaemon({
+    socketPath,
+    makeBotFn: () => {
+      order.push(fs.existsSync(socketPath) ? 'bot_after_bind' : 'bot_before_bind')
+      return stubBot()
+    },
+    log: () => {},
+  })
+  assert.deepStrictEqual(order, ['bot_after_bind'])
+
+  // And the daemon is functional end to end with the late-attached bot.
+  const c = await connectClient(socketPath)
+  bot.emit('spawn')
+  assert.deepStrictEqual(await c.nextEvent(), { event: 'ready', username: 'mc_agent' })
+  c.send({ id: 1, method: 'say', params: { message: 'on it' } })
+  assert.deepStrictEqual(await c.nextResponse(), { id: 1, result: { queued: 1 } })
+  await settle(30)
+  assert.deepStrictEqual(bot.chatCalls, ['on it'])
+  c.end()
+  await daemon.close()
+})
+
+test('a spawn-race loser exits before ever creating a bot (no duplicate login)', async () => {
+  const h = await daemonHarness()
+  let botsMade = 0
+  await assert.rejects(
+    () => startDaemon({
+      socketPath: h.socketPath,
+      makeBotFn: () => { botsMade += 1; return stubBot() },
+      log: () => {},
+    }),
+    /already|in use/i
+  )
+  assert.strictEqual(botsMade, 0, 'the loser must never begin a Minecraft login')
+  await h.daemon.close()
+})
+
+test('a client connecting before the bot exists gets bot_not_spawned, then full service after attachBot', async () => {
+  const socketPath = freshSocketPath()
+  let ready = false
+  const daemon = createDaemon({ isReady: () => ready, socketPath })
+  await daemon.listen()
+
+  const c = await connectClient(socketPath)
+  c.send({ id: 1, method: 'subscribe', params: { events: ['chat'] } })
+  assert.deepStrictEqual(await c.nextResponse(), { id: 1, result: { subscribed: ['chat'] } })
+  c.send({ id: 2, method: 'say', params: { message: 'too early' } })
+  assert.deepStrictEqual(await c.nextResponse(), { id: 2, error: 'bot_not_spawned' })
+
+  const bot = stubBot()
+  daemon.attachBot(bot)
+  ready = true
+  bot.emit('spawn')
+  assert.deepStrictEqual(await c.nextEvent(), { event: 'ready', username: 'mc_agent' })
+  c.send({ id: 3, method: 'say', params: { message: 'on it' } })
+  assert.deepStrictEqual(await c.nextResponse(), { id: 3, result: { queued: 1 } })
+  await settle(30)
+  assert.deepStrictEqual(bot.chatCalls, ['on it'])
+  c.end()
+  await daemon.close()
+})
+
+// --- stale-socket takeover: no TOCTOU, no unlinking what you do not own ---
+
+test('two daemons racing over a stale socket: exactly one wins, and the loser cannot take the winner down', async () => {
+  const socketPath = freshSocketPath()
+  fs.writeFileSync(socketPath, '') // leftover from a crashed daemon
+  const a = createDaemon({ bot: stubBot(), isReady: () => true, socketPath })
+  const b = createDaemon({ bot: stubBot(), isReady: () => true, socketPath })
+
+  // Kick off both listens CONCURRENTLY: without serialisation both probe
+  // (nothing listening), both unlink, both bind -- and the second unlink
+  // silently removes the first daemon's just-bound socket.
+  const results = await Promise.allSettled([a.listen(), b.listen()])
+  const fulfilled = results.filter((r) => r.status === 'fulfilled')
+  assert.strictEqual(fulfilled.length, 1, `exactly one daemon must win, got ${fulfilled.length}`)
+
+  const winner = results[0].status === 'fulfilled' ? a : b
+  const loser = winner === a ? b : a
+
+  // The loser's cleanup paths must not touch the winner's socket or pidfile.
+  await loser.close()
+  loser.cleanupSync()
+  assert.ok(fs.existsSync(socketPath), "the loser's cleanup unlinked the winner's socket")
+  assert.ok(fs.existsSync(socketPath + '.pid'), "the loser's cleanup unlinked the winner's pidfile")
+
+  // The winner is still reachable.
+  const c = await connectClient(socketPath)
+  assert.deepStrictEqual(await c.nextEvent(), { event: 'ready', username: 'mc_agent' })
+  c.end()
+  await winner.close()
+  assert.ok(!fs.existsSync(socketPath))
+})
+
+test('exit-hook cleanup never unlinks a socket path that was taken over by someone else', async () => {
+  const h = await daemonHarness()
+  // Simulate a takeover: the path is replaced behind this daemon's back.
+  fs.unlinkSync(h.socketPath)
+  const usurper = net.createServer()
+  await new Promise((r) => usurper.listen(h.socketPath, r))
+
+  h.daemon.cleanupSync() // the process.on('exit') path
+  assert.ok(fs.existsSync(h.socketPath), 'cleanup must not unlink a socket it no longer owns')
+  // (the usurper's own close() removes its file: Node unlinks a pipe path on close)
+  await new Promise((r) => usurper.close(r))
+  await h.daemon.close() // release the leaked listener; guards keep this a no-op on the path
+})
+
+test('fatal() never unlinks a socket path that was taken over by someone else', async () => {
+  let fatals = 0
+  const h = await daemonHarness({ onFatal: () => { fatals += 1 } })
+  fs.unlinkSync(h.socketPath)
+  const usurper = net.createServer()
+  await new Promise((r) => usurper.listen(h.socketPath, r))
+
+  h.bot.emit('kicked', 'spam')
+  await settle(20)
+  assert.strictEqual(fatals, 1)
+  assert.ok(fs.existsSync(h.socketPath), 'fatal must not unlink a socket it no longer owns')
+  await new Promise((r) => usurper.close(r))
+})
+
+test('after close() the path can be reused by a fresh daemon (the takeover lock is released)', async () => {
+  const socketPath = freshSocketPath()
+  const a = createDaemon({ bot: stubBot(), isReady: () => true, socketPath })
+  await a.listen()
+  await a.close()
+  const b = createDaemon({ bot: stubBot(), isReady: () => true, socketPath })
+  await b.listen()
+  await b.close()
+})
+
+// --- pidfile: how a client kills a provably-wedged daemon ---
+// Contract pinned with the Python side: on successful bind the daemon writes
+// its pid (decimal, trailing newline) to <socket_path>.pid, and removes that
+// file in exactly the cleanup paths that remove the socket -- but never a
+// pidfile that no longer contains its own pid.
+
+test('a successful bind writes <socket_path>.pid containing the daemon pid', async () => {
+  const h = await daemonHarness()
+  const pidPath = h.socketPath + '.pid'
+  assert.ok(fs.existsSync(pidPath), 'pidfile must exist after listen()')
+  assert.strictEqual(Number.parseInt(fs.readFileSync(pidPath, 'utf8'), 10), process.pid)
+  await h.daemon.close()
+  assert.ok(!fs.existsSync(pidPath), 'close() must remove the pidfile')
+})
+
+test('fatal cleanup removes the pidfile along with the socket', async () => {
+  const h = await daemonHarness({ onFatal: () => {} })
+  h.bot.emit('kicked', 'spam')
+  await settle(20)
+  assert.ok(!fs.existsSync(h.socketPath))
+  assert.ok(!fs.existsSync(h.socketPath + '.pid'))
+})
+
+test('cleanup leaves a pidfile now owned by another daemon alone', async () => {
+  const h = await daemonHarness()
+  const pidPath = h.socketPath + '.pid'
+  fs.writeFileSync(pidPath, String(process.pid + 12345) + '\n') // replaced behind our back
+  await h.daemon.close()
+  assert.ok(fs.existsSync(pidPath), 'must not delete a pidfile that is not ours')
+  fs.unlinkSync(pidPath)
 })

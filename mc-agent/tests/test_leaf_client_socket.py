@@ -247,7 +247,7 @@ def test_daemon_death_fails_waiters_and_respawns_on_next_call(sock_env):
 
 
 def test_stuck_owned_daemon_is_killed_and_replaced(sock_env):
-    """The old guarantee, adapted: a daemon that ignores even the abort probe
+    """The old guarantee, adapted: a daemon that ignores even the liveness probe
     is genuinely stuck. When THIS client spawned it (owns the handle), it may
     kill it so the next call gets a fresh one; the shared socket would
     otherwise keep accepting connections to a wedged process forever."""
@@ -266,21 +266,86 @@ def test_stuck_owned_daemon_is_killed_and_replaced(sock_env):
     client.close()
 
 
-def test_stuck_unowned_daemon_is_only_disconnected(sock_env):
-    """A stuck daemon this client did NOT spawn is not ours to kill: the
-    client disconnects (so its own state is clean) and leaves the process to
-    whoever owns it."""
+def test_stuck_unowned_daemon_is_killed_via_its_pidfile(sock_env):
+    """A daemon that ignores even the liveness probe is wedged for EVERY
+    client, not just the one that spawned it. The daemon writes its pid to
+    <socket>.pid on bind (the pinned mc-leaf contract), so a client that
+    merely connected -- or lost its Popen handle across a reconnect -- can
+    still kill it instead of looping on doomed connections forever. The
+    pidfile (which SIGKILL denies the daemon the chance to remove) is
+    cleaned up by the killer."""
     d, sock_path, marker = sock_env
     daemon = spawn_daemon_directly(sock_path, marker)
+    pid_path = Path(str(sock_path) + ".pid")
+    assert pid_path.read_text().strip() == str(daemon.pid)
     client = make_client(sock_path, marker, probe_timeout=0.5)
     client.start()
 
     with pytest.raises(LeafTimeoutError):
         client.call("hang_hard", {}, timeout=1)
 
-    assert daemon.poll() is None, "client killed a daemon it does not own"
+    daemon.wait(timeout=5)
+    assert daemon.poll() is not None, "wedged daemon was left accepting doomed connections"
+    assert not pid_path.exists(), "killer left the stale pidfile behind"
+
+    # The next call spawns a healthy replacement.
+    assert client.call("echo", {"k": 1}, timeout=10) == {"echo": {"k": 1}}
+    assert len(marker_pids(marker)) == 2
+    client.close()
+
+
+def test_stuck_daemon_with_no_pidfile_is_only_disconnected(sock_env):
+    """Graceful degradation: a wedged daemon that never wrote a pidfile (or
+    whose pidfile is gone) cannot be identified, so the client only
+    disconnects -- killing on a guess could hit a healthy process."""
+    d, sock_path, marker = sock_env
+    daemon = spawn_daemon_directly(sock_path, marker)
+    Path(str(sock_path) + ".pid").unlink()
+    client = make_client(sock_path, marker, probe_timeout=0.5)
+    client.start()
+
+    with pytest.raises(LeafTimeoutError):
+        client.call("hang_hard", {}, timeout=1)
+
+    assert daemon.poll() is None, "client killed a daemon it could not identify"
     client.close()
     assert daemon.poll() is None
+
+
+def test_unparsable_pidfile_is_handled_gracefully(sock_env):
+    """Garbage in the pidfile must never crash the timeout path or kill a
+    random pid: the client disconnects and leaves the process alone."""
+    d, sock_path, marker = sock_env
+    daemon = spawn_daemon_directly(sock_path, marker)
+    Path(str(sock_path) + ".pid").write_text("not-a-pid\n")
+    client = make_client(sock_path, marker, probe_timeout=0.5)
+    client.start()
+
+    with pytest.raises(LeafTimeoutError):
+        client.call("hang_hard", {}, timeout=1)
+
+    assert daemon.poll() is None
+    client.close()
+
+
+def test_liveness_probe_is_side_effect_free_on_a_shared_daemon(sock_env):
+    """The probe after a timed-out call used to send `abort`, which on a
+    SHARED daemon cancels an in-flight actuator some other client issued.
+    The probe is now a no-op `ping` (any reply -- including the daemon's
+    unknown-method error envelope, since the real leaf has no ping method
+    either -- proves the event loop is alive): a late reply must never abort
+    someone else's action."""
+    d, sock_path, marker = sock_env
+    client = make_client(sock_path, marker, probe_timeout=2.0)
+    client.start()
+
+    with pytest.raises(LeafTimeoutError, match="left running"):
+        client.call("slow", {"s": 3}, timeout=1)
+
+    assert client.call("abort_count", {}, timeout=5) == {"aborts": 0}, (
+        "the liveness probe sent an abort to a shared daemon"
+    )
+    client.close()
 
 
 def test_slow_call_does_not_block_fast_call_over_socket(sock_env):

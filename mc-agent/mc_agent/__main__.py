@@ -67,7 +67,19 @@ def build_deps(
     leaf = LeafClient(leaf_dir or LEAF_DIR,
                       socket_path=socket_path or LEAF_SOCKET_PATH)
     if start_leaf:
-        leaf.start()
+        try:
+            leaf.start()
+        except Exception:
+            # The Minecraft server being down at startup is a NORMAL
+            # condition (spec section 6: auto-reconnect with backoff), not a
+            # reason to die and take every Minecraft tool away until someone
+            # restarts the gateway. call() reconnects -- spawning the daemon
+            # if needed -- with backoff on demand, so serving with a
+            # currently-down leaf is exactly the designed degraded mode:
+            # tools answer with a readable "leaf down, retrying in Ns" until
+            # the server comes up.
+            log.warning("mc-leaf is not reachable at startup; serving anyway "
+                        "(calls will reconnect with backoff)", exc_info=True)
 
     conn = get_connection(db_path or MEMORY_DB_PATH)
     run_migrations(conn)
