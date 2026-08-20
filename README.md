@@ -86,7 +86,7 @@ there with **no reflexes at all** (see Known gaps).
 
 ```bash
 cd mc-agent && uv run pytest -q          # 162 tests
-cd mc-leaf  && node --test test/*.test.mjs   # 83 tests
+cd mc-leaf  && node --test test/*.test.mjs   # 104 tests
 ```
 
 Live tests need a running server and are opt-in:

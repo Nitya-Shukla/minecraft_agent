@@ -99,6 +99,21 @@ stop_leaf() {
   local pid; pid="$(leaf_pid)"
   [ -z "$pid" ] && { dim "leaf not running"; return; }
   kill "$pid" 2>/dev/null
+  for _ in $(seq 10); do [ -d "/proc/$pid" ] || break; sleep 1; done
+  # A wedged daemon never services SIGTERM: the handler runs on the event loop
+  # it is stuck in. Escalate, or the corpse keeps holding the abstract-namespace
+  # lock and every successor fails to bind against a socket nobody is serving.
+  if [ -d "/proc/$pid" ]; then
+    dim "leaf ignored SIGTERM (wedged?) — sending SIGKILL"
+    kill -9 "$pid" 2>/dev/null
+    for _ in $(seq 5); do [ -d "/proc/$pid" ] || break; sleep 1; done
+  fi
+  if [ -d "/proc/$pid" ]; then
+    red "leaf $pid would not die — kill it by hand before restarting"
+    return 1
+  fi
+  # Only now: while it was alive the pidfile was the one thing that could still
+  # identify it for a kill, so removing it early strands the daemon unkillable.
   rm -f "$LEAF_SOCKET" "$LEAF_SOCKET.pid"
   green "leaf stopped (bot left the game)"
 }
