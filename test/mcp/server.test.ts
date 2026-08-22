@@ -240,6 +240,31 @@ test('a successful call to abort returns the handler result as JSON text, no isE
   assert.equal(setGoalCalledWith, null)
 })
 
+// --- a handler resolving to `undefined` --------------------------------
+//
+// `ToolDef.handler` is typed `Promise<unknown>`, which legally permits
+// `undefined`. `JSON.stringify(undefined)` returns the runtime value
+// `undefined`, not the string `"undefined"` -- so an unguarded `ok()`
+// would build `{content: [{type: 'text', text: undefined}]}`, which fails
+// the SDK's own `CallToolResultSchema` re-validation (done outside this
+// module's try/catch) and surfaces as a rejected `callTool()` promise,
+// not an `isError` result. This drives that exact case through the real
+// client/server pipeline to prove it now resolves cleanly instead.
+
+test('a handler that resolves to undefined survives as valid JSON text, not a rejection', async () => {
+  const undefinedTool = fakeTool('returns_undefined', async () => undefined)
+  const server = buildServer(fakeCtx(), [undefinedTool])
+  const client = await connectedClient(server)
+
+  const result = await client.callTool({ name: 'returns_undefined', arguments: {} })
+
+  assert.ok(!result.isError, 'expected a successful result, not isError')
+  const content = result.content as Array<{ type: string; text: string }>
+  assert.equal(content[0]?.type, 'text')
+  assert.doesNotThrow(() => JSON.parse(content[0]!.text))
+  assert.equal(content[0]!.text, 'null')
+})
+
 // --- serveStdio smoke test -------------------------------------------------
 
 test('serveStdio connects the server to a transport and resolves', async () => {

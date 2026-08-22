@@ -18,7 +18,23 @@ interface ToolCallResult {
 }
 
 function ok(result: unknown): ToolCallResult {
-  return { content: [{ type: 'text', text: JSON.stringify(result) }] }
+  // `ToolDef.handler` is typed `Promise<unknown>`, which permits a future
+  // handler to resolve to `undefined`. `JSON.stringify(undefined)` returns
+  // the runtime value `undefined` (not the string `"undefined"`), so an
+  // unguarded `JSON.stringify` here would produce `text: undefined`,
+  // violating this type's own `text: string` shape. The MCP SDK's
+  // `Server.setRequestHandler` re-validates every `tools/call` result
+  // against `CallToolResultSchema` *outside* this module's try/catch
+  // (`wrappedHandler` in `@modelcontextprotocol/sdk/server/index.js`), so
+  // that malformed shape would throw a genuinely rejected `McpError` on
+  // the client side -- exactly the "exception reaches Hermes" failure
+  // this module exists to prevent. `JSON.stringify(null)` is unaffected
+  // (it correctly produces the string `"null"`), so only `undefined`
+  // needs the fallback; we serialize it as the string `"null"` too, so a
+  // handler with genuinely no result still yields valid, parseable JSON
+  // text. Do not "simplify" this back to a bare `JSON.stringify(result)`.
+  const text = result === undefined ? 'null' : JSON.stringify(result)
+  return { content: [{ type: 'text', text }] }
 }
 
 function errorResult(message: string): ToolCallResult {
