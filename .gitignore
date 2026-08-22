@@ -2,3 +2,4 @@ node_modules/
 dist/
 server/paper/
 *.log
+__pycache__/
