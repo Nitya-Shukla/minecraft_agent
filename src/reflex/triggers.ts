@@ -15,8 +15,14 @@ export const HOSTILE_TRIGGER_RADIUS = 4
 /** More than this many empty blocks below the feet counts as "falling". */
 const FALLING_DEPTH_BLOCKS = 3
 
-/** A single-observation health drop bigger than this counts as combat damage. */
-const HP_DROP_THRESHOLD = 4
+/**
+ * A single-observation health drop bigger than this counts as combat
+ * damage. Exported so `reflex/mitigations.ts` can classify the exact same
+ * "sudden drop" condition `isLowHpCombat` already used to fire the trigger
+ * in the first place, rather than defining a second threshold that could
+ * drift out of sync with this one.
+ */
+export const HP_DROP_THRESHOLD = 4
 
 /** Below this absolute health, danger fires regardless of trend. */
 const LOW_HP_THRESHOLD = 6
