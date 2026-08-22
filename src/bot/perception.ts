@@ -25,8 +25,17 @@ const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
 
 const HOSTILE_KIND = 'Hostile mobs'
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value))
+/**
+ * Clamps into [min, max], falling back to `fallback` for any non-finite
+ * input (NaN, +/-Infinity) rather than propagating it. `Number("garbage")`
+ * and arithmetic mistakes both produce NaN, and `Math.min`/`Math.max`
+ * silently pass NaN straight through -- a garbage `count` must not
+ * silently turn "here are your blocks" into "found nothing" with no
+ * `unknownNames` entry to explain why.
+ */
+function clamp(value: number, fallback: number, min: number, max: number): number {
+  const v = Number.isFinite(value) ? value : fallback
+  return Math.min(max, Math.max(min, v))
 }
 
 function distance(a: Vec3Like, b: Vec3Like): number {
@@ -41,8 +50,8 @@ export function findBlocks(
   bot: Bot,
   params: { names: string | string[]; radius?: number; count?: number }
 ): FindBlocksResult {
-  const radius = clamp(params.radius ?? DEFAULT_RADIUS, MIN_RADIUS, MAX_RADIUS)
-  const count = clamp(params.count ?? DEFAULT_COUNT, MIN_COUNT, MAX_COUNT)
+  const radius = clamp(params.radius ?? DEFAULT_RADIUS, DEFAULT_RADIUS, MIN_RADIUS, MAX_RADIUS)
+  const count = clamp(params.count ?? DEFAULT_COUNT, DEFAULT_COUNT, MIN_COUNT, MAX_COUNT)
   const rawNames = Array.isArray(params.names) ? params.names : [params.names]
 
   // Unknown names are collected, never thrown: a caller that invented a

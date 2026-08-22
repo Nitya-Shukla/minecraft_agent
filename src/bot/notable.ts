@@ -53,11 +53,14 @@ function scan(bot: Bot): Record<string, number> {
  * become a broken snapshot, and must not retry hot every call while it
  * stays broken -- the failure itself is cached for the same TTL as a
  * success.
+ *
+ * `now` defaults to `Date.now` and exists as a seam so tests can control
+ * TTL expiry directly instead of sleeping real time.
  */
-export function notableBlocks(bot: Bot): Record<string, number> {
-  const now = Date.now()
+export function notableBlocks(bot: Bot, now: () => number = Date.now): Record<string, number> {
+  const currentTime = now()
   const cached = cache.get(bot)
-  if (cached && cached.expiresAt > now) return cached.result
+  if (cached && cached.expiresAt > currentTime) return cached.result
 
   let result: Record<string, number>
   try {
@@ -65,6 +68,6 @@ export function notableBlocks(bot: Bot): Record<string, number> {
   } catch {
     result = {}
   }
-  cache.set(bot, { expiresAt: now + NOTABLE_CACHE_TTL_MS, result })
+  cache.set(bot, { expiresAt: currentTime + NOTABLE_CACHE_TTL_MS, result })
   return result
 }
