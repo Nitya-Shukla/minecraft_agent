@@ -29,6 +29,7 @@ export interface MineResult {
 export type CraftFailureReason =
   | 'unknown_item' | 'no_recipe_for_item' | 'missing_ingredients'
   | 'no_crafting_table_in_reach' | 'missing_ingredients_and_no_crafting_table_in_reach'
+  | 'craft_failed'
 export interface CraftResult {
   crafted: boolean
   count: number

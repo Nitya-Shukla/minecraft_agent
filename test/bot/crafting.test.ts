@@ -316,6 +316,25 @@ test('a partial craft reports the measured delta rather than the requested count
   assert.ok(result.count < 8, 'must not report the requested count')
 })
 
+// --- craft_failed: a usable recipe that never delivers ----------------------
+
+test('a usable recipe whose click simulation fails from the very first click reports craft_failed', async () => {
+  // Same technique as "a partial craft reports the measured delta" above,
+  // but arranged so the very first click throws -- nothing is consumed and
+  // nothing lands, so the measured delta is 0. bot.craft() itself rejects
+  // (its window-open/click sequence never completes), which craft()'s
+  // catch-all is required to absorb: the only thing that may determine the
+  // outcome is the measured inventory delta, not whether the promise
+  // resolved or rejected.
+  const bot = createTestBot({ inventory: [{ name: 'oak_log', count: 1 }] })
+  bot.clickWindow = async () => {
+    throw new Error('simulated desync before any click lands')
+  }
+
+  const result = await craft(bot, { item: 'oak_planks' })
+  assert.deepEqual(result, { crafted: false, count: 0, reason: 'craft_failed' })
+})
+
 test('canonicalName is applied to the requested item name', async () => {
   const bot = createTestBot({ inventory: [{ name: 'oak_log', count: 1 }] })
   const result = await craft(bot, { item: 'minecraft:Oak Planks' })
