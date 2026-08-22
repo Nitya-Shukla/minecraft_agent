@@ -260,3 +260,59 @@ test('pickup goto rejecting (drop despawned mid-walk) still reports mined:true h
   assert.equal(result.mined, true)
   assert.deepEqual(result.pickedUp, [])
 })
+
+// --- pickup timer must not leak -------------------------------------------
+
+test('a successful pickup clears its timeout timer instead of leaking a live one', async () => {
+  // Promise.race settles on whichever side wins but never cancels the
+  // loser. If collectDrop's internal timeout isn't explicitly cleared once
+  // the walk (the winning side here) resolves, its setTimeout keeps a live
+  // handle pending for the rest of the pickup timeout on every successful
+  // pickup -- a leaked timer, not just a slow test suite. Instrumenting
+  // the real global setTimeout/clearTimeout (rather than node:test's mock
+  // timers, which don't expose "was this handle cleared") is the only way
+  // to observe that directly: this fails against a version that races the
+  // timeout without ever calling clearTimeout on it, because `cleared`
+  // stays empty while `scheduled` does not.
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const scheduled: ReturnType<typeof setTimeout>[] = []
+  const cleared: ReturnType<typeof setTimeout>[] = []
+
+  globalThis.setTimeout = ((handler: Parameters<typeof setTimeout>[0], ms?: number) => {
+    const id = realSetTimeout(handler, ms)
+    scheduled.push(id)
+    return id
+  }) as typeof setTimeout
+
+  globalThis.clearTimeout = ((id: Parameters<typeof clearTimeout>[0]) => {
+    cleared.push(id as ReturnType<typeof setTimeout>)
+    return realClearTimeout(id)
+  }) as typeof clearTimeout
+
+  try {
+    let blockState = 'stone'
+    const dropEntity = { position: { x: 5, y: 64, z: 5 }, name: 'item' }
+    const { bot } = fakeBot({
+      position: { x: 5, y: 64, z: 4 },
+      blockAt: () => ({ name: blockState, position: { x: 5, y: 64, z: 5 } }),
+      goto: async () => {
+        // The pickup walk resolves immediately: it wins the race against
+        // the timeout, which is exactly the case the leak hits.
+      },
+      dig: async () => {
+        blockState = 'air'
+      },
+      entities: { '1': dropEntity },
+      items: () => [],
+    })
+
+    await mine(bot, { x: 5, y: 64, z: 5 })
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  }
+
+  assert.ok(scheduled.length > 0, 'expected the pickup timeout to have been scheduled')
+  assert.deepEqual(cleared, scheduled, 'every scheduled pickup timeout must be cleared, not left pending')
+})

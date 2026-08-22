@@ -59,8 +59,21 @@ function findNearestItemEntity(bot: Bot, near: Vec3Like) {
   return best
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+/**
+ * Returns both the timeout promise and a way to cancel it. `Promise.race`
+ * settles on whichever promise wins but never cancels the loser -- if the
+ * pickup walk wins (the common case), a plain `setTimeout` here would keep
+ * a live timer pending for the rest of `PICKUP_TIMEOUT_MS` after every
+ * successful pickup, which both slows down anything awaiting the process
+ * event loop draining and, in production, is a tool call that looks
+ * "slow" for no reason. The caller cancels this once the race settles.
+ */
+function delay(ms: number): { promise: Promise<void>; cancel: () => void } {
+  let handle: ReturnType<typeof setTimeout>
+  const promise = new Promise<void>((resolve) => {
+    handle = setTimeout(resolve, ms)
+  })
+  return { promise, cancel: () => clearTimeout(handle) }
 }
 
 /**
@@ -77,11 +90,15 @@ export async function collectDrop(bot: Bot, near: Vec3Like): Promise<ItemStack[]
   const drop = findNearestItemEntity(bot, near)
   if (drop) {
     const goal = new GoalFollow(drop, 0)
+    const timeout = delay(PICKUP_TIMEOUT_MS)
     try {
-      await Promise.race([bot.pathfinder.goto(goal), delay(PICKUP_TIMEOUT_MS)])
+      await Promise.race([bot.pathfinder.goto(goal), timeout.promise])
     } catch {
       // Unreachable, despawned mid-walk, or preempted -- fall through and
       // report whatever inventory gain actually happened, honestly.
+    } finally {
+      // Whichever side of the race won, the timer must not linger.
+      timeout.cancel()
     }
   }
   const after = inventorySnapshot(bot)
