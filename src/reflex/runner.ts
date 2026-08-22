@@ -86,8 +86,29 @@ export class ReflexRunner {
   private readonly events: ReflexEvent[] = []
   private running = false
 
+  /**
+   * True while a `handleEvent()` call is mid-flight. `physicsTick` fires
+   * roughly every 50ms in real mineflayer, but `abort()`/`mitigate()` can
+   * legitimately take up to tens of seconds (design spec: `moveTo` up to
+   * 60s) -- without this guard a second tick arriving mid-await would kick
+   * off a fully concurrent second `handleEvent()`, racing two `abort()`+
+   * `mitigate()` sequences against the same bot and letting whichever one
+   * happens to resolve last clobber `previousHealth` with a stale reading.
+   * The guard simply drops (not queues) an event that arrives while one is
+   * already running: since the next real tick is ~50ms away in production
+   * (or fires immediately once a test emits another event), any danger
+   * that is still present gets re-evaluated on fresh state and mitigated
+   * again right after, so nothing is lost except a redundant concurrent
+   * call that would only have stepped on the first one's toes anyway.
+   */
+  private inFlight = false
+
   private readonly onEvent = (): void => {
-    void this.handleEvent()
+    if (this.inFlight) return
+    this.inFlight = true
+    void this.handleEvent().finally(() => {
+      this.inFlight = false
+    })
   }
 
   constructor(bot: Bot, opts: { cooldownMs?: number; deps?: Partial<ReflexRunnerDeps> } = {}) {

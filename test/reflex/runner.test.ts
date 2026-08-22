@@ -110,6 +110,123 @@ test('on a trigger firing, abort is awaited to completion before mitigate is eve
   runner._shutdownForTests()
 })
 
+test('an event arriving while handleEvent is still in flight does not start a concurrent second abort/mitigate', async () => {
+  let abortCalls = 0
+  let mitigateCalls = 0
+  let resolveAbort: (() => void) | null = null
+  let resolveMitigate: (() => void) | null = null
+
+  const { bot, runner } = makeRunner({
+    worldState: () => ws({ nearbyHostiles: [hostile(1)] }),
+    detect: () => 'hostileNearby',
+    abort: async () => {
+      abortCalls += 1
+      await new Promise<void>((resolve) => { resolveAbort = resolve })
+      return { aborted: true, wasActive: true }
+    },
+    mitigate: async () => {
+      mitigateCalls += 1
+      await new Promise<void>((resolve) => { resolveMitigate = resolve })
+      return { action: 'flee' }
+    },
+  })
+  runner.start()
+
+  // Tick 1 starts and blocks inside abort().
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(abortCalls, 1)
+
+  // Tick 2 arrives while tick 1 is still awaiting abort() -- it must be
+  // dropped outright, never starting a second, concurrent abort() call.
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(abortCalls, 1, 'a second concurrent abort() must not start while the first is in flight')
+
+  resolveAbort!()
+  await flush()
+  assert.equal(mitigateCalls, 1)
+
+  // Tick 3 arrives while tick 1 is now awaiting mitigate() -- also dropped.
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(mitigateCalls, 1, 'a second concurrent mitigate() must not start while the first is in flight')
+
+  resolveMitigate!()
+  await flush()
+  await flush()
+
+  // Only once tick 1 has fully finished does the runner accept a fresh
+  // tick again -- proving the guard drops overlapping events without
+  // getting permanently stuck.
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(abortCalls, 2, 'the guard must release once the in-flight call has settled')
+
+  resolveAbort!()
+  await flush()
+  resolveMitigate!()
+  await flush()
+  assert.equal(mitigateCalls, 2)
+
+  runner._shutdownForTests()
+})
+
+test('previousHealth is not corrupted by an overlapping tick carrying a fresher health reading', async () => {
+  const seenPreviousHealth: Array<number | null> = []
+  let worldStateCalls = 0
+  let resolveMitigate: (() => void) | null = null
+
+  const { bot, runner } = makeRunner({
+    // Reproduces the review's exact repro: tick 1 observes an
+    // earlier/staler health (15) and has the SLOWER mitigate; a would-be
+    // tick 2 would observe a later/more-current health (5) and (in the
+    // pre-fix code) could resolve concurrently and clobber
+    // `previousHealth` back to a stale value depending on resolution
+    // order. With the in-flight guard, tick 2 must never even observe
+    // world state -- it is dropped before `worldState()` is called.
+    worldState: () => {
+      worldStateCalls += 1
+      return ws({ health: worldStateCalls === 1 ? 15 : 5, nearbyHostiles: [hostile(1)] })
+    },
+    detect: () => 'hostileNearby',
+    abort: async () => ({ aborted: true, wasActive: true }),
+    mitigate: async (_bot, _trigger, _ws, previousHealth) => {
+      seenPreviousHealth.push(previousHealth)
+      // Tick 1's mitigate is the slow one -- it stays pending until the
+      // test explicitly resolves it.
+      await new Promise<void>((resolve) => { resolveMitigate = resolve })
+      return { action: 'flee' }
+    },
+  })
+  runner.start()
+
+  // Tick 1: health=15, mitigate blocks mid-flight.
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(worldStateCalls, 1)
+
+  // Tick 2 arrives while tick 1's mitigate is still pending.
+  bot.emit('physicsTick')
+  await flush()
+  assert.equal(worldStateCalls, 1, 'tick 2 must be dropped while tick 1 is in flight, not observe fresh state')
+
+  resolveMitigate!()
+  await flush()
+  await flush()
+
+  // A subsequent, non-overlapping tick must see previousHealth = 15
+  // (tick 1's health) -- never a corrupted or stale value, and proving
+  // the guard did not get the runner permanently stuck.
+  bot.emit('physicsTick')
+  await flush()
+  resolveMitigate!()
+  await flush()
+
+  assert.deepEqual(seenPreviousHealth, [null, 15])
+  runner._shutdownForTests()
+})
+
 test('a persisting danger mitigates on every tick but counts only once per cooldown window', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] })
   let mitigateCalls = 0
