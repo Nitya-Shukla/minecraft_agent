@@ -91,7 +91,23 @@ export class SayQueue {
     if (this.timer) return // a send is already scheduled; it will drain the next line
     const line = this.pending.shift()
     if (line === undefined) return
-    this.bot.chat(line)
+    try {
+      this.bot.chat(line)
+    } catch (err) {
+      // mineflayer's real bot.chat() dereferences bot._client, which is
+      // undefined before the bot has spawned or after it has disconnected
+      // -- a `say` landing in that window throws. That must not crash this
+      // process and take every chat-socket client down with it (one
+      // client's action must not affect the bot or other clients).
+      //
+      // The failed line is dropped, not retried: the failure is almost
+      // always persistent for the current connection state (not spawned /
+      // already disconnected), so an immediate retry would just throw
+      // again with no backoff and no chance of succeeding sooner. The
+      // queue itself is not wedged, though -- pacing continues below so
+      // any remaining lines still get sent once the bot is usable again.
+      console.error('SayQueue: bot.chat() threw; dropping this line and continuing', err)
+    }
     this.timer = setTimeout(() => {
       this.timer = undefined
       this.pump()
