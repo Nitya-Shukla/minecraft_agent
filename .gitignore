@@ -1,8 +1,5 @@
+.superpowers/
 node_modules/
-__pycache__/
-*.pyc
-.venv/
-*.db
-*.db-shm
-*.db-wal
-.env
+dist/
+server/paper/
+*.log
