@@ -53,6 +53,29 @@ function flakyConnect(failCount: number): { connect: () => Bot; bots: FakeBot[] 
   return { connect, bots }
 }
 
+/**
+ * Connects successfully exactly once; every later attempt (i.e. the
+ * reconnect after that first bot disconnects) returns a bare `EventEmitter`
+ * that never emits `spawn`/`end`/`error`, so `connectWithBackoff`'s retry
+ * hangs forever. Used to pin the runtime in the "disconnected, reconnect
+ * still pending" gap with no race against an actual reconnect completing.
+ */
+function connectOnceThenHang(): { connect: () => Bot; bots: FakeBot[] } {
+  const bots: FakeBot[] = []
+  let attempts = 0
+  function connect(): Bot {
+    attempts += 1
+    if (attempts === 1) {
+      const bot = new FakeBot(0)
+      bots.push(bot)
+      setImmediate(() => bot.emit('spawn'))
+      return bot as unknown as Bot
+    }
+    return new EventEmitter() as unknown as Bot
+  }
+  return { connect, bots }
+}
+
 /** A `startChat` fake recording every call and every handle it hands back. */
 function fakeStartChat(): {
   startChat: (bot: Bot, socketPath: string) => Promise<ChatServerHandle>
@@ -181,18 +204,71 @@ test('nothing writes to stdout across a failed-then-succeeded buildRuntime run',
 
 // --- disconnect and reconnect -------------------------------------------------
 
-test('an existing connection dropping swaps ctx.bot/ctx.reflex to a fresh pair and restarts the chat server', async () => {
+test('an existing connection dropping swaps ctx.bot/ctx.reflex to a fresh pair and restarts the chat server', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+
+  // Both the fake close() and the fake startChat() append to one shared,
+  // ordered log, and close() has a genuine artificial async gap (a mocked
+  // setTimeout, not a synchronous side effect). This is what lets the test
+  // actually distinguish "close() was called" from "close() was awaited to
+  // completion before the next startChat() began": review of commit
+  // 8677a62 found that a fire-and-forget `chatHandle.close()` (the `await`
+  // dropped) still passed a same-tick call-counter assertion, because the
+  // counter incremented synchronously regardless of whether the caller
+  // awaited the returned promise. A real async gap plus an ordered log is
+  // the only way to catch that regression.
+  const CLOSE_DELAY_MS = 20
+  const log: string[] = []
+  const calls: Array<{ bot: Bot; socketPath: string }> = []
+  const handles: Array<{ closeCalls: number }> = []
+  async function startChat(bot: Bot, socketPath: string): Promise<ChatServerHandle> {
+    calls.push({ bot, socketPath })
+    const record = { closeCalls: 0 }
+    handles.push(record)
+    log.push('startChat-called')
+    return {
+      async close(): Promise<void> {
+        log.push('close-start')
+        record.closeCalls += 1
+        await new Promise<void>((resolve) => setTimeout(resolve, CLOSE_DELAY_MS))
+        log.push('close-end')
+      },
+    }
+  }
+
   const { connect, bots } = flakyConnect(0)
-  const { startChat, calls, handles } = fakeStartChat()
   const runtime = await build({ connect, startChat })
 
   await waitFor(() => calls.length === 1)
   const firstBot = bots[0]!
   const firstReflex = runtime.reflex
   const firstChat = runtime.chat
+  log.length = 0 // only the reconnect's close-then-start ordering matters below
 
   firstBot.emit('end')
-  await waitFor(() => calls.length === 2)
+
+  // waitFor's own setImmediate-based polling is safe alongside a mocked
+  // setTimeout (same pattern as test/chat/server.test.ts), but the mocked
+  // clock still has to be driven forward by hand for close()'s setTimeout
+  // to ever fire.
+  const deadline = Date.now() + 2000
+  while (calls.length < 2) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the reconnect to start a new chat server')
+    t.mock.timers.tick(CLOSE_DELAY_MS)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  // Drain a few more mocked-timer ticks so close()'s pending setTimeout
+  // (scheduled whenever chatHandle.close() actually ran, which itself
+  // depends on the await under test) gets a chance to fire and push
+  // "close-end" -- regardless of whether it landed before or after
+  // startChat-called. Without this, a fire-and-forget close() can leave
+  // "close-end" simply never logged by the time we inspect it below,
+  // which would fail the weaker "both must be logged" assertion instead
+  // of clearly demonstrating the ordering violation.
+  for (let i = 0; i < 5; i += 1) {
+    t.mock.timers.tick(CLOSE_DELAY_MS)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
 
   assert.notEqual(runtime.bot, firstBot)
   assert.equal(runtime.bot, bots[1])
@@ -201,4 +277,49 @@ test('an existing connection dropping swaps ctx.bot/ctx.reflex to a fresh pair a
   assert.ok(runtime.reflex.isRunning())
   assert.notEqual(runtime.chat, firstChat)
   assert.equal(handles[0]?.closeCalls, 1, 'the previous chat server was closed before the new one started')
+
+  const closeEndIdx = log.indexOf('close-end')
+  const startChatIdx = log.indexOf('startChat-called')
+  assert.ok(closeEndIdx !== -1 && startChatIdx !== -1, 'both close-end and startChat-called must be logged')
+  assert.ok(
+    closeEndIdx < startChatIdx,
+    'chatHandle.close() must be awaited to completion before the next startChat() begins'
+  )
+})
+
+// --- ctx.reflex resets to disconnected alongside ctx.bot -----------------------
+
+test('after the bot disconnects, get_status degrades recentEvents to unknown too, not just the bot-derived fields', async () => {
+  const { connect, bots } = connectOnceThenHang()
+  const { startChat, calls } = fakeStartChat()
+  const runtime = await build({ connect, startChat })
+
+  await waitFor(() => calls.length === 1)
+  const client = await connectedClient(runtime)
+
+  const beforeDisconnect = await client.callTool({ name: 'get_status', arguments: {} })
+  const before = JSON.parse((beforeDisconnect.content as Array<{ text: string }>)[0]!.text)
+  assert.notEqual(
+    before.recentEvents,
+    'unknown',
+    'sanity: the reflex is live (an empty array, not unknown) before disconnect'
+  )
+
+  const firstBot = bots[0]!
+  firstBot.emit('end')
+  // connectOnceThenHang's reconnect attempt never resolves, so once ctx.bot
+  // flips away from the dead first bot it stays disconnected for the rest
+  // of the test -- there is no race to lose here.
+  await waitFor(() => runtime.bot !== (firstBot as unknown as Bot))
+
+  const afterDisconnect = await client.callTool({ name: 'get_status', arguments: {} })
+  const after = JSON.parse((afterDisconnect.content as Array<{ text: string }>)[0]!.text)
+  assert.equal(after.health, 'unknown')
+  assert.equal(after.food, 'unknown')
+  assert.equal(after.position, 'unknown')
+  assert.equal(
+    after.recentEvents,
+    'unknown',
+    "ctx.reflex must also reset to the disconnected placeholder on disconnect, not keep serving the old ReflexRunner's stale history"
+  )
 })

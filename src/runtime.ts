@@ -145,7 +145,12 @@ export async function buildRuntime(opts: BuildRuntimeOptions = {}): Promise<Runt
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         console.error(`mc-bot: failed to wire up reflex/chat for a new connection: ${message}`)
+        // ctx.reflex may already be a real ReflexRunner bound to this dead
+        // bot (if reflex.start() succeeded but chat wiring below it threw)
+        // -- reset both together so get_status degrades consistently. See
+        // the reset below for the full reasoning.
         ctx.bot = disconnectedBot()
+        ctx.reflex = disconnectedReflex()
         await sleep(backoff.initialMs)
         continue
       }
@@ -153,7 +158,21 @@ export async function buildRuntime(opts: BuildRuntimeOptions = {}): Promise<Runt
       await waitForDisconnect(bot)
       // Ruling B.1: back to the throwing placeholder for the whole gap
       // until the next reconnect succeeds and reassigns ctx.bot again.
+      //
+      // ctx.reflex resets alongside ctx.bot rather than being left pointing
+      // at the now-dead bot's ReflexRunner: get_status is the only consumer
+      // of ctx.reflex, and its `safe()` wrapper already degrades every
+      // field -- health/food/position via ctx.bot, recentEvents via
+      // ctx.reflex -- to 'unknown' independently. Leaving the old
+      // ReflexRunner in place would make recentEvents keep returning
+      // stale-but-plausible historical events (it has no notion of bot
+      // liveness) while the other fields correctly go 'unknown' in the
+      // same response -- an inconsistent, misleading answer. There is no
+      // other consumer that would benefit from retaining history across a
+      // reconnect gap, so a straightforward reset (not a "stale but
+      // present" hybrid) keeps the contract simple and honest.
       ctx.bot = disconnectedBot()
+      ctx.reflex = disconnectedReflex()
     }
   }
 
