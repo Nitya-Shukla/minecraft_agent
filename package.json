@@ -16,7 +16,8 @@
     "mineflayer-pathfinder": "git+https://github.com/PrismarineJS/mineflayer-pathfinder.git#d1f4d7fdbebc452f390a9bc8b64e9d8ebfdb9f95",
     "minecraft-data": "^3.0.0",
     "vec3": "^0.1.10",
-    "zod": "^3.23.0"
+    "zod": "^3.23.0",
+    "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
