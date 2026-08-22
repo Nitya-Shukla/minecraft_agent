@@ -257,6 +257,34 @@ test('a solid block to the side is used when nothing is below (offset order is a
   assert.deepEqual(result, { placed: true })
 })
 
+test('down wins over a competing solid neighbor above -- REFERENCE_OFFSETS priority order, not just success', async () => {
+  // Solid blocks both below (x:1,y:64,z:0) AND above (x:1,y:66,z:0) the
+  // target (x:1,y:65,z:0). If the documented "down first" priority is
+  // actually honored, the reference block used for the block_place packet
+  // must be the one below, not the one above -- a bug that inverts
+  // REFERENCE_OFFSETS's target-to-neighbor math (computing `target - offset`
+  // against offsets meant for `target + offset`, or vice versa) would still
+  // report `placed: true` here since either neighbor is solid enough to
+  // build against, but it would pick the wrong one.
+  const { bot, writes } = createTestBot({
+    inventory: [{ name: 'dirt', count: 1 }],
+    blocks: {
+      [posKey({ x: 1, y: 64, z: 0 })]: 'block',
+      [posKey({ x: 1, y: 66, z: 0 })]: 'block',
+    },
+  })
+  const result = await place(bot, { x: 1, y: 65, z: 0, item: 'dirt' })
+  assert.deepEqual(result, { placed: true })
+
+  const placeWrite = writes.find((w) => w.name === 'block_place')
+  assert.ok(placeWrite, 'bot.placeBlock() must actually attempt the placement')
+  assert.deepEqual(
+    { x: placeWrite.packet.location.x, y: placeWrite.packet.location.y, z: placeWrite.packet.location.z },
+    { x: 1, y: 64, z: 0 },
+    'the reference block must be the one below the target, not the one above',
+  )
+})
+
 // --- place: not confirmed -------------------------------------------------
 
 test('a placement the server never confirms is reported honestly, not thrown', async (t) => {

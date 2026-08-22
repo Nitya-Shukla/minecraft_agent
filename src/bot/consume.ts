@@ -23,14 +23,23 @@ const PLACE_REACH = 4
  * use -- including the reflex layer's "place a block underfoot" mitigation
  * (design spec's `reflex/mitigations.ts`) -- is scaffolding beneath the
  * bot, not building outward. Sides next, then up last.
+ *
+ * Each entry is the *direction from the neighbor to the target*, not the
+ * direction from the target to the neighbor: the loop below computes
+ * `neighborPos = target - offset`, so the "down" entry (wanting the
+ * neighbor at `target.y - 1`) must be `{ y: 1 }`, and "up" (`target.y + 1`)
+ * must be `{ y: -1 }`. `face` (passed to `bot.placeBlock` as-is) is exactly
+ * this same offset, since `neighborPos + offset === target` by construction
+ * regardless of sign -- only the priority order depends on getting these
+ * values right.
  */
 const REFERENCE_OFFSETS: Vec3Like[] = [
-  { x: 0, y: -1, z: 0 },
-  { x: 0, y: 0, z: -1 },
-  { x: 0, y: 0, z: 1 },
-  { x: -1, y: 0, z: 0 },
-  { x: 1, y: 0, z: 0 },
   { x: 0, y: 1, z: 0 },
+  { x: 0, y: 0, z: 1 },
+  { x: 0, y: 0, z: -1 },
+  { x: 1, y: 0, z: 0 },
+  { x: -1, y: 0, z: 0 },
+  { x: 0, y: -1, z: 0 },
 ]
 
 function distance(a: Vec3Like, b: Vec3Like): number {
