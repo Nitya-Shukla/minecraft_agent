@@ -8,12 +8,34 @@ import type { Bot } from 'mineflayer'
 export const MAX_LINE_LENGTH = 250
 
 /**
- * Paper kicks a client for chatting too fast. One line per second, shared
- * across every `say()` call rather than restarted per call, is what
- * actually protects against that -- two calls issued back-to-back must
- * still land a full second apart.
+ * Vanilla's own anti-spam kick (not a Paper config toggle) tracks a spam
+ * counter per player: +20 per chat line sent, -1 per server tick (20
+ * ticks/sec), kicking once it crosses a threshold. At exactly 1000ms
+ * between lines, the +20 from one line and the -20/sec of decay cancel out
+ * exactly -- a zero-margin steady state, not a safety margin. Observed
+ * live: a 9-line reply (a model dumping a large tool result verbatim into
+ * chat -- see `MAX_LINES_PER_SAY` below for the other half of this fix) got
+ * "Kicked for spamming" at that pacing, most plausibly from ordinary event
+ * loop/timer jitter tipping the balance during a long burst. 1500ms gives
+ * real headroom (decay outpaces the increment by 10/sec) rather than
+ * relying on perfectly exact timer intervals to net to zero.
  */
-const SAY_INTERVAL_MS = 1000
+export const SAY_INTERVAL_MS = 1500
+
+/**
+ * Hard cap on how many lines a single `say()` call will ever enqueue.
+ * A legitimate conversational reply essentially never needs this many
+ * lines; when a reply does, it is far more likely to be a model dumping
+ * structured tool output verbatim (observed live: a 2246-character
+ * world-state dump) than a message actually meant to be read in-game.
+ * Capped, not merely paced slower, because pacing alone still means
+ * eventually sending an unbounded number of lines for an unbounded
+ * response -- the actual protection against a runaway reply is a ceiling,
+ * with a visible marker so it's clear to a reader that more was cut, not a
+ * silently truncated mid-sentence line.
+ */
+const MAX_LINES_PER_SAY = 6
+const TRUNCATION_MARKER = '... (truncated)'
 
 /**
  * Flattens the markdown emphasis an LLM is likely to produce in a chat
@@ -68,7 +90,19 @@ export function splitMessage(text: string, maxLen = MAX_LINE_LENGTH): string[] {
 }
 
 /**
- * Paces `bot.chat()` calls to one per second, shared across every call to
+ * Truncates `lines` to at most `maxLines`, replacing whatever falls off
+ * the end with a single visible marker line rather than silently dropping
+ * it -- a reader (or a log) can tell more was cut, instead of a reply that
+ * just stops mid-thought with no indication anything is missing. A no-op
+ * when `lines` already fits.
+ */
+export function capLines(lines: string[], maxLines = MAX_LINES_PER_SAY): string[] {
+  if (lines.length <= maxLines) return lines
+  return [...lines.slice(0, maxLines - 1), TRUNCATION_MARKER]
+}
+
+/**
+ * Paces `bot.chat()` calls to one per interval, shared across every call to
  * `say()` made on this queue -- not a fresh cadence per call. The first
  * line of an otherwise-idle queue sends immediately; everything queued
  * after it waits behind a single timer.
@@ -83,7 +117,7 @@ export class SayQueue {
   ) {}
 
   say(message: string): void {
-    this.pending.push(...splitMessage(flattenMarkdown(message)))
+    this.pending.push(...capLines(splitMessage(flattenMarkdown(message))))
     this.pump()
   }
 

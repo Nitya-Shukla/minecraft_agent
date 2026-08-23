@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Bot } from 'mineflayer'
 import { startChatServer } from '../../src/chat/server.ts'
+import { SAY_INTERVAL_MS } from '../../src/chat/say.ts'
 
 /**
  * A real EventEmitter shaped like the slice of `Bot` this module touches:
@@ -202,7 +203,7 @@ test('say() over 250 characters is split into multiple bot.chat() calls, none ov
 
     // Drain the rest of the pacing queue.
     while (bot.chatLog.length < 2) {
-      t.mock.timers.tick(1000)
+      t.mock.timers.tick(SAY_INTERVAL_MS)
       await new Promise((resolve) => setImmediate(resolve))
     }
     for (const line of bot.chatLog) {
@@ -212,7 +213,7 @@ test('say() over 250 characters is split into multiple bot.chat() calls, none ov
   })
 })
 
-test('two separate say() calls are paced one line per second, not sent immediately', async (t) => {
+test('two separate say() calls are paced one line per interval, not sent immediately', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   await withServer(async ({ bot, sockPath }) => {
     const client = await connect(sockPath)
@@ -228,13 +229,13 @@ test('two separate say() calls are paced one line per second, not sent immediate
     await new Promise((resolve) => setImmediate(resolve))
     await new Promise((resolve) => setImmediate(resolve))
 
-    assert.equal(bot.chatLog.length, 1, 'second call must not fire before the 1s pacing window')
+    assert.equal(bot.chatLog.length, 1, 'second call must not fire before the pacing window')
 
-    t.mock.timers.tick(999)
+    t.mock.timers.tick(SAY_INTERVAL_MS - 1)
     await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(bot.chatLog.length, 1, 'must still not have fired at 999ms')
+    assert.equal(bot.chatLog.length, 1, `must still not have fired at ${SAY_INTERVAL_MS - 1}ms`)
 
-    t.mock.timers.tick(2)
+    t.mock.timers.tick(1)
     await waitFor(() => bot.chatLog.length >= 2)
     assert.equal(bot.chatLog[1], 'second')
     client.destroy()
