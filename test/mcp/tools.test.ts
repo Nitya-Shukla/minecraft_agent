@@ -79,14 +79,14 @@ test('every tool has a unique name, a non-empty description, and a schema', () =
 
     assert.ok(t.schema instanceof z.ZodType, `${t.name}'s schema is not a zod schema`)
   }
-  assert.equal(ALL_TOOLS.length, 9)
+  assert.equal(ALL_TOOLS.length, 10)
 })
 
-test('ALL_TOOLS contains exactly the nine specified tools', () => {
+test('ALL_TOOLS contains exactly the ten specified tools', () => {
   const names = ALL_TOOLS.map((t) => t.name).sort()
   assert.deepEqual(names, [
     'abort', 'craft', 'eat', 'find_blocks', 'get_status',
-    'get_world_state', 'mine', 'move_to', 'place',
+    'get_world_state', 'mine', 'move_to', 'place', 'toss',
   ])
 })
 

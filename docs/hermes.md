@@ -29,7 +29,7 @@ mcp_servers:
       MC_USERNAME: mc_agent
 ```
 
-Check Hermes sees all 9 tools:
+Check Hermes sees all 10 tools:
 
 ```bash
 hermes mcp test minecraft

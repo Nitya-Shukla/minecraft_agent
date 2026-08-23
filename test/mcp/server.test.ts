@@ -69,13 +69,13 @@ function fakeTool(name: string, handler: ToolDef<any>['handler']): ToolDef<any> 
 
 // --- tools/list ---------------------------------------------------------
 
-test('tools/list returns exactly the nine real tools from ALL_TOOLS', async () => {
+test('tools/list returns exactly the ten real tools from ALL_TOOLS', async () => {
   const server = buildServer(fakeCtx())
   const client = await connectedClient(server)
 
   const { tools } = await client.listTools()
 
-  assert.equal(tools.length, 9)
+  assert.equal(tools.length, 10)
   assert.deepEqual(
     new Set(tools.map((t) => t.name)),
     new Set(ALL_TOOLS.map((t) => t.name))

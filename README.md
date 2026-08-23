@@ -7,7 +7,8 @@ is the brain; this repo is its hands, eyes, and reflexes.
 you (game chat) → Hermes → MCP tools → mc-bot → Minecraft
 ```
 
-- **9 tools** — `move_to`, `mine`, `place`, `craft`, `eat`, `abort` (the
+- **10 tools** — `move_to`, `mine`, `place`, `craft`, `eat`, `toss` (drop an
+  item — the only way to give something to a nearby player), `abort` (the
   stop button — cancels an in-flight action), `get_world_state`,
   `find_blocks`, `get_status`
 - **A reflex layer** — in-process, no LLM, reacting directly to mineflayer's

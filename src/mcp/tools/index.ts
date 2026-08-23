@@ -8,6 +8,7 @@ import { tool as abortTool } from './abort.ts'
 import { tool as getWorldStateTool } from './get-world-state.ts'
 import { tool as findBlocksTool } from './find-blocks.ts'
 import { tool as getStatusTool } from './get-status.ts'
+import { tool as tossTool } from './toss.ts'
 
 export type { ToolDef, ToolContext } from './types.ts'
 
@@ -21,4 +22,5 @@ export const ALL_TOOLS: ToolDef<any>[] = [
   getWorldStateTool,
   findBlocksTool,
   getStatusTool,
+  tossTool,
 ]
