@@ -1,0 +1,56 @@
+name: minecraft-platform
+label: Minecraft
+kind: platform
+version: 0.3.0
+description: >
+  Minecraft in-game chat gateway adapter for Hermes Agent.
+  Connects to the chat socket that mc-bot's own runtime opens (Task 15's
+  src/runtime.ts) -- it never starts mc-bot itself. Chat pushed over that
+  socket arrives as inbound events; replies go out as the socket's `say`
+  command, which mc-bot flattens markdown on, splits, and paces. Messages
+  beginning with a trigger prefix (default "hermes" or "!") are dispatched
+  to the agent.
+
+  Security: on online-mode=false servers in-game usernames are NOT
+  authenticated -- anyone who can reach the server can join under any name.
+  MINECRAFT_ALLOWED_USERS is spam control there, not authentication. Keep
+  the Minecraft server on localhost.
+author: Deepak
+# ``requires_env`` / ``optional_env`` entries are surfaced in the
+# ``hermes config`` UI via the platform-plugin env var injector in
+# ``hermes_cli/config.py``. Nothing is hard-required: the socket path has a
+# sane default matching mc-bot's own runtime.ts default.
+requires_env: []
+optional_env:
+  - name: MC_CHAT_SOCKET
+    description: "Unix socket mc-bot's own chat bridge listens on (default: /tmp/mc-bot-chat.sock; same variable/default as mc-bot's src/runtime.ts)"
+    prompt: "mc-bot chat socket path"
+    password: false
+  - name: MINECRAFT_TRIGGER_PREFIXES
+    description: "Comma-separated chat trigger prefixes (default: 'hermes,!'; '*' responds to every message)"
+    prompt: "Trigger prefixes"
+    password: false
+  - name: MINECRAFT_ALLOWED_USERS
+    description: "Comma-separated in-game usernames allowed to talk to the agent (unauthenticated on offline-mode servers -- spam control, not auth)"
+    prompt: "Allowed player names (comma-separated)"
+    password: false
+  - name: MINECRAFT_ALLOW_ALL_USERS
+    description: "Allow any player to talk to the agent (true/false)"
+    prompt: "Allow all players? (true/false)"
+    password: false
+  - name: MINECRAFT_HOME_CHANNEL
+    description: "Chat id for cron / notification delivery (default: minecraft)"
+    prompt: "Home channel (or empty)"
+    password: false
+  - name: MINECRAFT_BACKOFF_BASE
+    description: "Reconnect backoff starting delay in seconds (default: 1.0)"
+    prompt: "Backoff base seconds"
+    password: false
+  - name: MINECRAFT_BACKOFF_MAX
+    description: "Reconnect backoff ceiling in seconds (default: 30.0)"
+    prompt: "Backoff max seconds"
+    password: false
+  - name: MINECRAFT_PLATFORM_HINT
+    description: "Override the system-prompt hint that keeps replies short and chat-friendly"
+    prompt: "Platform hint override (or empty)"
+    password: false

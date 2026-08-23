@@ -1,8 +1,5 @@
 node_modules/
+dist/
+server/paper/
+*.log
 __pycache__/
-*.pyc
-.venv/
-*.db
-*.db-shm
-*.db-wal
-.env

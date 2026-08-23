@@ -1,0 +1,27 @@
+{
+  "name": "mc-bot",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "test:live": "MC_LIVE=1 node --import tsx --test \"test/live/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node --import tsx src/main.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "mineflayer": "^4.20.0",
+    "mineflayer-pathfinder": "git+https://github.com/PrismarineJS/mineflayer-pathfinder.git#d1f4d7fdbebc452f390a9bc8b64e9d8ebfdb9f95",
+    "minecraft-data": "^3.0.0",
+    "vec3": "^0.1.10",
+    "zod": "^3.23.0",
+    "zod-to-json-schema": "^3.25.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
