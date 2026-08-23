@@ -384,3 +384,50 @@ test('previousHealth tracked across ticks is exactly what gets passed to mitigat
   assert.deepEqual(seenPreviousHealth, [null, 12])
   runner._shutdownForTests()
 })
+
+test('jump control is released once drowning stops being the active trigger, including on a tick with no trigger at all', async () => {
+  // mitigateDrowning (mitigations.ts) holds the bot's real `jump` control
+  // directly rather than pathfinding, because that is what actually beats
+  // real Minecraft's ~3-second-to-death air budget. Nothing else ever
+  // touches this bot's jump control, so the runner itself is responsible
+  // for releasing it once drowning is no longer the trigger -- otherwise a
+  // resolved drowning episode would leave the bot jumping indefinitely.
+  // `mitigate` itself is never called on a no-trigger tick, so this
+  // specifically proves the runner's own cleanup, not mitigate()'s.
+  let trigger: TriggerName | null = 'drowning'
+  const controlStateCalls: Array<{ control: string; state: boolean }> = []
+  const { bot, runner } = makeRunner({
+    worldState: () => ws({ air: 2 }),
+    detect: () => trigger,
+    abort: async () => ({ aborted: true, wasActive: false }),
+    mitigate: async () => ({ action: 'swim-up' }),
+  })
+  bot.setControlState = (control: string, state: boolean) => controlStateCalls.push({ control, state })
+  runner.start()
+
+  bot.emit('physicsTick')
+  await flush()
+  assert.deepEqual(controlStateCalls, [], 'drowning ticks are mitigate()\'s job, not the runner\'s -- it must not touch jump itself while still drowning')
+
+  trigger = null // air has recovered; drowning is no longer the active trigger
+  bot.emit('physicsTick')
+  await flush()
+  assert.deepEqual(controlStateCalls, [{ control: 'jump', state: false }])
+  runner._shutdownForTests()
+})
+
+test('jump control is released even if setControlState throws, and does not crash the reflex loop', async () => {
+  const { bot, runner } = makeRunner({
+    worldState: () => ws(),
+    detect: () => null,
+    abort: async () => ({ aborted: true, wasActive: false }),
+    mitigate: async () => ({ action: 'noop' }),
+  })
+  bot.setControlState = () => { throw new Error('control state rejected') }
+  runner.start()
+  await assert.doesNotReject(async () => {
+    bot.emit('physicsTick')
+    await flush()
+  })
+  runner._shutdownForTests()
+})

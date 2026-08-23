@@ -54,14 +54,20 @@ function fakeBot(
   inventory: Array<{ name: string; count: number }> = [],
   blocks: Record<string, string> = {}
 ) {
-  return {
+  const controlStateCalls: Array<{ control: string; state: boolean }> = []
+  const bot = {
     registry,
     inventory: { items: () => inventory.map((i) => ({ name: i.name, count: i.count, type: registry.itemsByName[i.name]?.id ?? -1 })) },
     blockAt: (pos: { x: number; y: number; z: number }) => {
       const name = blocks[`${pos.x},${pos.y},${pos.z}`]
       return name ? { name } : null
     },
+    setControlState: (control: string, state: boolean) => {
+      controlStateCalls.push({ control, state })
+    },
   } as any
+  bot.controlStateCalls = controlStateCalls
+  return bot
 }
 
 function moveToStub(result: Partial<MoveResult> = {}): (bot: unknown, p: unknown) => Promise<MoveResult> {
@@ -95,48 +101,54 @@ test('hostileNearby with no hostile in range still flees along a fixed heading, 
   assert.ok(Number.isFinite(target.x) && Number.isFinite(target.z))
 })
 
-test('drowning surfaces at the real first air block, not a blind offset', async () => {
-  // Water fills y+1..y+2, real air starts at y+3 -- well within any fixed
-  // offset, so this alone would pass against the old blind "+5" logic too.
-  // It exists to pin the exact-position behavior once air genuinely exists.
-  const bot = fakeBot([], { '5,42,5': 'water', '5,43,5': 'water', '5,44,5': 'air' })
-  const moveTo = moveToStub()
+test('drowning holds the jump control directly rather than pathfinding', async () => {
+  // Real Minecraft depletes air at 20 ticks/second while submerged -- a
+  // moveTo-based rescue (the previous approach) goes through
+  // mineflayer-pathfinder's full A* search before the bot moves at all,
+  // and observed live that latency did not reliably beat the ~3-second
+  // budget: the bot drowned with a *correctly computed* surface target it
+  // never reached in time. Holding `jump` directly is what a real player
+  // does to swim up, and mineflayer applies it on the very next physics
+  // tick with no search involved -- this is the actual fix.
+  const bot = fakeBot([], { '5,44,5': 'air' })
   const state = ws({ position: { x: 5, y: 40, z: 5 }, air: 2 })
-  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
-  assert.equal(outcome.action, 'surface')
-  const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
-  assert.deepEqual(target, { x: 5, y: 44, z: 5 })
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo: moveToStub(), eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'swim-up')
+  assert.deepEqual(bot.controlStateCalls, [{ control: 'jump', state: true }])
 })
 
-test('drowning in water deeper than the old fixed offset still finds the real surface', async () => {
-  // The bug this guards against: the previous mitigation blindly targeted
-  // y+5 regardless of actual depth. Water here fills all the way to y+9;
-  // a target of y+5 (or anywhere below y+10) is still fully submerged, so
-  // the old logic would have "succeeded" at a point that never surfaces,
-  // and the reflex would keep re-firing the identical blind target forever
-  // -- observed live as the bot sinking in place. Real air only starts at
-  // y+10, well past the old fixed offset.
+test('drowning still computes and reports the real surface position for observability, without using it to pathfind', async () => {
+  // Water fills y+1..y+9 -- deeper than the old fixed "+5" offset that used
+  // to strand the bot -- with real air only at y+10. The swim-up mitigation
+  // does not route through this position (jump alone rises through open
+  // water on its own), but it is still surfaced in the result so a caller
+  // (get_status, logs) can see where the bot is actually trying to go.
   const from = { x: 5, y: 40, z: 5 }
   const blocks: Record<string, string> = {}
   for (let dy = 1; dy <= 9; dy++) blocks[`${from.x},${from.y + dy},${from.z}`] = 'water'
   blocks[`${from.x},${from.y + 10},${from.z}`] = 'air'
   const bot = fakeBot([], blocks)
-  const moveTo = moveToStub()
   const state = ws({ position: from, air: 2 })
-  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
-  assert.equal(outcome.action, 'surface')
-  const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
-  assert.deepEqual(target, { x: 5, y: 50, z: 5 }, `expected the real surface at y=50 (y+10), not a blind offset`)
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo: moveToStub(), eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'swim-up')
+  assert.deepEqual(outcome.result, { target: { x: 5, y: 50, z: 5 } })
 })
 
-test('drowning with no air found within the scan range falls back to the top of the scan rather than throwing', async () => {
+test('drowning with no air found within the scan range still holds jump rather than giving up or throwing', async () => {
   const bot = fakeBot() // no blocks registered at all -> blockAt returns null everywhere
-  const moveTo = moveToStub()
   const state = ws({ position: { x: 5, y: 40, z: 5 }, air: 2 })
-  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
-  assert.equal(outcome.action, 'surface')
-  const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
-  assert.deepEqual(target, { x: 5, y: 72, z: 5 }, 'falls back to y + MAX_SURFACE_SCAN_BLOCKS (32)')
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo: moveToStub(), eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'swim-up')
+  assert.deepEqual(bot.controlStateCalls, [{ control: 'jump', state: true }])
+})
+
+test('drowning survives setControlState itself throwing, reporting an honest error result', async () => {
+  const bot = fakeBot()
+  bot.setControlState = () => { throw new Error('control state rejected') }
+  const state = ws({ position: { x: 5, y: 40, z: 5 }, air: 2 })
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo: moveToStub(), eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'swim-up')
+  assert.deepEqual(outcome.result, { error: 'control state rejected' })
 })
 
 test('hunger calls eat() directly', async () => {

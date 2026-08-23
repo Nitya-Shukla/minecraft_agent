@@ -155,6 +155,23 @@ export class ReflexRunner {
     }
 
     const trigger = this.deps.detect(ws, this.previousHealth)
+    // `mitigateDrowning` (mitigations.ts) holds the bot's real `jump`
+    // control directly rather than going through a `moveTo`/pathfinder
+    // call, because that raw input is what actually beats real Minecraft's
+    // ~3-second-to-death air budget. Nothing else ever sets `jump` on this
+    // bot, so once drowning genuinely stops being the active trigger --
+    // including the "no trigger at all" tick, which never reaches
+    // `mitigate()` below -- this is the one place left to release it.
+    // Without this, a resolved drowning episode would leave the bot
+    // jumping indefinitely on whatever it standing on next.
+    if (trigger !== 'drowning') {
+      try {
+        this.bot.setControlState('jump', false)
+      } catch {
+        // Best-effort cleanup on a fake/incomplete bot (tests) must not
+        // crash the reflex loop.
+      }
+    }
     if (trigger) {
       // Abort first, then mitigate -- load-bearing order (design spec §4):
       // the in-flight moveTo this preempts must have already rejected

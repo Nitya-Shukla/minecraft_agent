@@ -118,9 +118,33 @@ async function mitigateHostileNearby(bot: Bot, ws: WorldState, deps: MitigationD
   return { action: 'flee', result }
 }
 
-async function mitigateDrowning(bot: Bot, ws: WorldState, deps: MitigationDeps): Promise<MitigationResult> {
-  const result = await deps.moveTo(bot, surfaceTarget(bot, ws))
-  return { action: 'surface', result }
+/**
+ * Real Minecraft depletes air at 20 ticks/second while submerged -- a bot
+ * observed at ~50 ticks of air can hit 0 and start taking damage in under
+ * three seconds. `moveTo` (the previous approach) goes through
+ * mineflayer-pathfinder's full A* search before the bot moves at all;
+ * observed live, that search-plus-swim latency does not reliably beat that
+ * budget, and the bot drowned with the *correct* surface target computed
+ * but never reached in time. This holds the bot's own `jump` control
+ * directly instead -- the same input a real player mashes to swim upward
+ * -- which mineflayer's physics applies on the very next tick with zero
+ * search overhead, exactly like a player treading water. `surfaceTarget`
+ * still matters for knowing whether real air actually exists within reach
+ * (an air position under a solid ceiling would need pathfinding to route
+ * around it, which this deliberately does not attempt -- open water with
+ * air somewhere above is the case this must win, and does not need routing
+ * at all: holding jump rises straight up through open water on its own).
+ * `bot.setControlState` never throws for a valid control name, but this is
+ * wrapped defensively anyway since a physical control call failing must
+ * never crash the reflex loop the way an uncaught throw would.
+ */
+async function mitigateDrowning(bot: Bot, ws: WorldState): Promise<MitigationResult> {
+  try {
+    bot.setControlState('jump', true)
+  } catch (err) {
+    return { action: 'swim-up', result: { error: err instanceof Error ? err.message : String(err) } }
+  }
+  return { action: 'swim-up', result: { target: surfaceTarget(bot, ws) } }
 }
 
 async function mitigateHunger(bot: Bot, deps: MitigationDeps): Promise<MitigationResult> {
@@ -196,7 +220,7 @@ export async function mitigate(
       case 'hostileNearby':
         return await mitigateHostileNearby(bot, ws, deps)
       case 'drowning':
-        return await mitigateDrowning(bot, ws, deps)
+        return await mitigateDrowning(bot, ws)
       case 'hunger':
         return await mitigateHunger(bot, deps)
       case 'falling':
