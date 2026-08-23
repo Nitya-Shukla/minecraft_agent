@@ -28,6 +28,22 @@ const { pathfinder, Movements } = pathfinderPkg
 export const LEAF_FLOOR_PENALTY = 25
 
 /**
+ * mineflayer-pathfinder's own default (`Movements.liquidCost = 1`) charges
+ * a water tile almost nothing extra -- roughly the same as a plain step on
+ * dry ground. Observed live: a bot told to find/collect logs happily routed
+ * straight through a pond that was barely shorter than walking around it,
+ * because the A* search saw no real reason not to. This is a *preference*,
+ * not a prohibition, mirroring `LEAF_FLOOR_PENALTY`: if water genuinely is
+ * the destination (the caller asked to cross a lake, or there is no dry
+ * route at all), the search still finds and takes that route -- a real step
+ * cost, however large, is never a hard block the way an infinite cost or a
+ * >100 per-move reject would be. 20 makes a single wet tile cost roughly as
+ * much as the leaf penalty, so the search only pays it when there genuinely
+ * is no comparably-short dry alternative.
+ */
+export const WATER_STEP_PENALTY = 20
+
+/**
  * mineflayer-pathfinder gives its internal A* search 5000ms per `goto` call
  * before giving up with "Took to long to decide path to goal!". Live, this
  * was not a sign the path didn't exist -- three consecutive moves failed
@@ -54,6 +70,12 @@ export function resolveBotOptions(
 
 export function groundMovements(bot: Bot, MovementsCtor: typeof MovementsType = Movements): MovementsType {
   const moves = new MovementsCtor(bot)
+  // `liquidCost` is set at runtime in the library's own constructor
+  // (lib/movements.js: `this.liquidCost = 1`) but, like `exclusionAreasStep`
+  // above, is absent from the published `.d.ts` (which only declares the
+  // unrelated `liquids: Set<number>` of liquid block ids) -- a real,
+  // respected property the types simply never caught up to.
+  ;(moves as unknown as { liquidCost: number }).liquidCost = WATER_STEP_PENALTY
   const leafIds = new Set(
     Object.values(bot.registry.blocksByName)
       .filter((block) => block.name.endsWith('_leaves'))

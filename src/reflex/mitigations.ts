@@ -1,6 +1,8 @@
 import type { Bot } from 'mineflayer'
+import { Vec3 } from 'vec3'
 import { moveTo as realMoveTo } from '../bot/movement.ts'
 import { eat as realEat, place as realPlace, type EatResult, type PlaceResult } from '../bot/consume.ts'
+import { AIR_NAMES } from '../bot/perception.ts'
 import { HP_DROP_THRESHOLD, type TriggerName } from './triggers.ts'
 import type { WorldState, Vec3Like, MoveResult } from '../bot/types.ts'
 
@@ -26,15 +28,21 @@ export const defaultMitigationDeps: MitigationDeps = { moveTo: realMoveTo, eat: 
 const FLEE_DISTANCE = 8
 
 /**
- * How many blocks above the current position to aim for when surfacing.
- * `WorldState` has no water-depth field, so this cannot be computed
- * exactly -- 5 blocks clears any ordinary river/ocean/cave-lake depth the
- * bot is likely to be drowning in. `moveTo`'s `GoalNear` (range 1) settles
- * as soon as the path is interrupted or the block is reached, so aiming a
- * little high on a shallow puddle costs a bit of wasted pathing, not a
- * real problem; aiming too low would leave the bot still submerged.
+ * How far up to scan for real air before giving up and aiming at the top
+ * of the scan anyway. A blind fixed-height offset (the previous approach)
+ * assumes a shallow body of water: in anything deeper than that offset,
+ * the computed target is still submerged, `moveTo` "succeeds" at reaching
+ * a point that never surfaces, drowning keeps firing, and the reflex
+ * recomputes the identical blind target every tick -- observed live as the
+ * bot sinking in place while repeatedly "trying" to surface. Scanning for
+ * the actual first non-liquid block above the bot, the same technique
+ * `distanceToGroundBelow` (perception.ts) already uses downward for solid
+ * ground, fixes this by construction: the target is real air, not a guess.
+ * 32 covers any ocean/cave-lake depth in normal generation; the fallback
+ * (scan exhausted, still submerged) is honest failure via `moveTo`'s own
+ * result, not silence.
  */
-const SURFACE_ABOVE_BLOCKS = 5
+const MAX_SURFACE_SCAN_BLOCKS = 32
 
 /**
  * Direction and distance to flee, given the current position and (if any)
@@ -67,9 +75,21 @@ function fleeTarget(ws: WorldState): Vec3Like {
   return { x: from.x + dx, y: from.y, z: from.z + dz }
 }
 
-function surfaceTarget(ws: WorldState): Vec3Like {
+/**
+ * Scans straight up from the bot's feet for the first block that is
+ * genuinely air (not water, not the water's own surface tension -- `water`
+ * blocks are non-solid but are not in `AIR_NAMES`), and targets that. Never
+ * throws: `bot.blockAt` returning null (unloaded chunk) is treated the same
+ * as "not air yet, keep scanning", matching this codebase's established
+ * convention (see perception.ts's own null handling).
+ */
+function surfaceTarget(bot: Bot, ws: WorldState): Vec3Like {
   const from = ws.position
-  return { x: from.x, y: from.y + SURFACE_ABOVE_BLOCKS, z: from.z }
+  for (let dy = 1; dy <= MAX_SURFACE_SCAN_BLOCKS; dy++) {
+    const block = bot.blockAt(new Vec3(from.x, from.y + dy, from.z))
+    if (block && AIR_NAMES.has(block.name)) return { x: from.x, y: from.y + dy, z: from.z }
+  }
+  return { x: from.x, y: from.y + MAX_SURFACE_SCAN_BLOCKS, z: from.z }
 }
 
 function belowTarget(ws: WorldState): Vec3Like {
@@ -99,7 +119,7 @@ async function mitigateHostileNearby(bot: Bot, ws: WorldState, deps: MitigationD
 }
 
 async function mitigateDrowning(bot: Bot, ws: WorldState, deps: MitigationDeps): Promise<MitigationResult> {
-  const result = await deps.moveTo(bot, surfaceTarget(ws))
+  const result = await deps.moveTo(bot, surfaceTarget(bot, ws))
   return { action: 'surface', result }
 }
 

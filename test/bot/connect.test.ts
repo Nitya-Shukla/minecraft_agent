@@ -2,7 +2,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import minecraftData from 'minecraft-data'
 import pathfinderPkg from 'mineflayer-pathfinder'
-import { resolveBotOptions, groundMovements, LEAF_FLOOR_PENALTY, PATH_THINK_TIMEOUT_MS } from '../../src/bot/connect.ts'
+import {
+  resolveBotOptions,
+  groundMovements,
+  LEAF_FLOOR_PENALTY,
+  WATER_STEP_PENALTY,
+  PATH_THINK_TIMEOUT_MS,
+} from '../../src/bot/connect.ts'
 
 const { Movements } = pathfinderPkg
 const registry = minecraftData('1.21.4')
@@ -57,6 +63,22 @@ test('a block with no position from pathfinder\'s own neighbor search does not c
       .reduce((a: number, b: number) => a + b, 0)
     assert.equal(cost, 0, 'no position means no penalty can be computed -- fall back to zero, not a crash')
   })
+})
+
+test('water is penalised well past the library default but never hard-blocked', () => {
+  // mineflayer-pathfinder's own default (`Movements.liquidCost = 1`) is set
+  // deep inside the library's private getMoveForward/getMoveDiagonal cost
+  // accumulation, not through any seam this codebase owns (unlike
+  // exclusionAreasStep, which is our own callback and directly invokable) --
+  // so, matching this file's own precedent for PATH_THINK_TIMEOUT_MS
+  // (another raw config value the library consumes internally), this checks
+  // the value groundMovements actually sets and its safety bounds, rather
+  // than re-deriving the library's private cost-accumulation logic.
+  const bot: any = { registry, blockAt: () => null, entity: { position: { x: 0, y: 64, z: 0 } } }
+  const moves = groundMovements(bot, Movements) as any
+  assert.equal(moves.liquidCost, WATER_STEP_PENALTY)
+  assert.ok(WATER_STEP_PENALTY > 1, 'must be a real deterrent, not the library default of 1')
+  assert.ok(WATER_STEP_PENALTY < 100, 'a preference, never a hard block: water must stay reachable when it is genuinely the destination')
 })
 
 test('the think budget beats the library default and fits under the tool timeout', () => {

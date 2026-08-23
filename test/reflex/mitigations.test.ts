@@ -42,10 +42,25 @@ function hostile(distance: number, x = distance): EntityRef {
  * simple stand-ins for those via `mitigate`'s `deps` parameter instead of
  * re-proving pathfinder/inventory/network behaviour.
  */
-function fakeBot(inventory: Array<{ name: string; count: number }> = []) {
+/**
+ * `blocks` is a plain `Map` keyed by `"x,y,z"` -- the same hand-built voxel
+ * map pattern established across this codebase's tests (mining.ts, place.ts,
+ * connect.ts) -- so `surfaceTarget`'s upward scan runs against real
+ * `bot.blockAt` semantics (a position with no entry means an unloaded chunk,
+ * returning `null`, exactly like a real disconnected/never-generated column)
+ * rather than a hand-picked list of "known air positions".
+ */
+function fakeBot(
+  inventory: Array<{ name: string; count: number }> = [],
+  blocks: Record<string, string> = {}
+) {
   return {
     registry,
     inventory: { items: () => inventory.map((i) => ({ name: i.name, count: i.count, type: registry.itemsByName[i.name]?.id ?? -1 })) },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const name = blocks[`${pos.x},${pos.y},${pos.z}`]
+      return name ? { name } : null
+    },
   } as any
 }
 
@@ -80,16 +95,48 @@ test('hostileNearby with no hostile in range still flees along a fixed heading, 
   assert.ok(Number.isFinite(target.x) && Number.isFinite(target.z))
 })
 
-test('drowning surfaces by moving upward from the current position', async () => {
-  const bot = fakeBot()
+test('drowning surfaces at the real first air block, not a blind offset', async () => {
+  // Water fills y+1..y+2, real air starts at y+3 -- well within any fixed
+  // offset, so this alone would pass against the old blind "+5" logic too.
+  // It exists to pin the exact-position behavior once air genuinely exists.
+  const bot = fakeBot([], { '5,42,5': 'water', '5,43,5': 'water', '5,44,5': 'air' })
   const moveTo = moveToStub()
   const state = ws({ position: { x: 5, y: 40, z: 5 }, air: 2 })
   const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
   assert.equal(outcome.action, 'surface')
   const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
-  assert.ok(target.y > 40, `expected a target above y=40, got ${target.y}`)
-  assert.equal(target.x, 5)
-  assert.equal(target.z, 5)
+  assert.deepEqual(target, { x: 5, y: 44, z: 5 })
+})
+
+test('drowning in water deeper than the old fixed offset still finds the real surface', async () => {
+  // The bug this guards against: the previous mitigation blindly targeted
+  // y+5 regardless of actual depth. Water here fills all the way to y+9;
+  // a target of y+5 (or anywhere below y+10) is still fully submerged, so
+  // the old logic would have "succeeded" at a point that never surfaces,
+  // and the reflex would keep re-firing the identical blind target forever
+  // -- observed live as the bot sinking in place. Real air only starts at
+  // y+10, well past the old fixed offset.
+  const from = { x: 5, y: 40, z: 5 }
+  const blocks: Record<string, string> = {}
+  for (let dy = 1; dy <= 9; dy++) blocks[`${from.x},${from.y + dy},${from.z}`] = 'water'
+  blocks[`${from.x},${from.y + 10},${from.z}`] = 'air'
+  const bot = fakeBot([], blocks)
+  const moveTo = moveToStub()
+  const state = ws({ position: from, air: 2 })
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'surface')
+  const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
+  assert.deepEqual(target, { x: 5, y: 50, z: 5 }, `expected the real surface at y=50 (y+10), not a blind offset`)
+})
+
+test('drowning with no air found within the scan range falls back to the top of the scan rather than throwing', async () => {
+  const bot = fakeBot() // no blocks registered at all -> blockAt returns null everywhere
+  const moveTo = moveToStub()
+  const state = ws({ position: { x: 5, y: 40, z: 5 }, air: 2 })
+  const outcome = await mitigate(bot, 'drowning', state, null, { moveTo, eat: async () => ({ ate: false }), place: async () => ({ placed: false }) })
+  assert.equal(outcome.action, 'surface')
+  const target = (moveTo as any).calls[0] as { x: number; y: number; z: number }
+  assert.deepEqual(target, { x: 5, y: 72, z: 5 }, 'falls back to y + MAX_SURFACE_SCAN_BLOCKS (32)')
 })
 
 test('hunger calls eat() directly', async () => {

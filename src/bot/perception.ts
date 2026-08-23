@@ -21,7 +21,7 @@ const MAX_COUNT = 256
 const MAX_GROUND_SCAN = 32
 
 /** Names that never count as "something to stand on". */
-const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
+export const AIR_NAMES = new Set(['air', 'cave_air', 'void_air'])
 
 const HOSTILE_KIND = 'Hostile mobs'
 
