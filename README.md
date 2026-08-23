@@ -29,7 +29,7 @@ Design notes: [the design spec](docs/superpowers/specs/2026-08-23-mc-bot-typescr
 ## Setup
 
 ```bash
-git clone <repo> && cd mc-bot
+git clone <repo> && cd minecraft_agent
 npm install
 
 # Minecraft server (downloads Paper, writes server.properties)
