@@ -37,6 +37,28 @@ test('standing on leaves is penalised but never impossible', () => {
     'must be finite: an infinite penalty strands a bot already on the canopy')
 })
 
+test('a block with no position from pathfinder\'s own neighbor search does not crash the exclusion step', () => {
+  // Observed live: mineflayer-pathfinder's neighbor-search cache can hand
+  // this callback a block reference with no `.position` (a chunk-load-edge
+  // artifact) -- `.position.offset(...)` on that used to throw, and since
+  // this runs inside pathfinder's synchronous neighbor computation with no
+  // surrounding try/catch, the throw took down the entire process, not just
+  // the in-flight move. The fix must return a safe fallback cost instead.
+  const leafId = registry.blocksByName.oak_leaves!.id
+  const bot: any = {
+    registry,
+    blockAt: () => ({ type: leafId, name: 'oak_leaves', boundingBox: 'block' }),
+    entity: { position: { x: 0, y: 64, z: 0 } },
+  }
+  const moves = groundMovements(bot, Movements)
+  assert.doesNotThrow(() => {
+    const cost = moves.exclusionAreasStep
+      .map((fn: any) => fn({ position: undefined }))
+      .reduce((a: number, b: number) => a + b, 0)
+    assert.equal(cost, 0, 'no position means no penalty can be computed -- fall back to zero, not a crash')
+  })
+})
+
 test('the think budget beats the library default and fits under the tool timeout', () => {
   assert.ok(PATH_THINK_TIMEOUT_MS > 5000, 'the 5s default was the real cause of path timeouts')
   assert.ok(PATH_THINK_TIMEOUT_MS < 60000)

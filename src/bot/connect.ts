@@ -68,6 +68,15 @@ export function groundMovements(bot: Bot, MovementsCtor: typeof MovementsType = 
   // arity, so this compiles against the tuple type without a cast.
   if (leafIds.size > 0) {
     moves.exclusionAreasStep.push((block) => {
+      // mineflayer-pathfinder's own neighbor-search cache can hand this
+      // callback a block reference with no `.position` (observed live at a
+      // chunk-load edge) -- `.offset` on that throws and, since this runs
+      // inside pathfinder's synchronous neighbor computation with nothing
+      // above it to catch, an uncaught throw here kills the whole process,
+      // not just the in-flight move. No penalty is the safe fallback: this
+      // is an optional cost heuristic, so skipping it for one malformed
+      // reference costs nothing but a possibly-suboptimal path choice.
+      if (!block?.position) return 0
       const below = bot.blockAt(block.position.offset(0, -1, 0), false)
       return below && leafIds.has(below.type) ? LEAF_FLOOR_PENALTY : 0
     })
